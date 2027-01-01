@@ -1,51 +1,54 @@
 # Orca Stencil Studio
 
-**All-in-One 3D Stencil, T-Shirt Block-Print Stamp & Bullet Journal Pen-Trace Card Studio for OrcaSlicer 2.5+**
+**Multi-AI 3D Stencil, 4-Layer Banksy, Cookie Cutter + Embosser 2-in-1, Curved Mug Wrap, 3D Fabric Stamp & Bullet Journal Studio for OrcaSlicer 2.5+**
 
-Design flexible spray stencils, decoupage texture-paste borders, ergonomic 3D fabric block-print stamps, and ultrathin bullet journal drawing cards directly inside OrcaSlicer — 100% offline, zero external CAD required, and 100% printer-preserving.
+![Orca Stencil Studio v3.0 Hero](banners/banner_1_hero_ai_studio.jpg)
+
+Design flexible spray stencils, 4-layer Banksy street-art sets, 2-in-1 cookie cutters with embosser stamps, curved cylindrical mug wraps, ergonomic 3D fabric block-print stamps, and ultrathin bullet journal drawing cards directly inside OrcaSlicer — with an optional built-in Multi-AI Art Studio and 100% printer-preserving `.3MF` export.
 
 ---
 
-## Key Features
+## Multi-AI Art Studio & 4-Layer Banksy Stencils
 
-### 1. Classic Stencil Mode (Spray, Coffee & Decoupage)
-- **Calibrated Thickness Presets:** 0.9 mm Flexible Spray Pro default (3 × 0.30 mm layers for clean flex and zero paint bleed), 1.2 mm Coffee/Latte with handle, and 1.8 mm Decoupage / 3D Texture Paste relief.
-- **Ergonomic Finger Lift Tabs:** Add a corner or side peel-up tab so you can lift freshly painted stencils cleanly without smudging wet paint.
-- **Decoupage & Surface Plates:** 10 plate shapes including Rectangular, Square, Round, Coffee/Latte Handle, Hexagon, **Decoupage L-Corner**, and **Repeatable Border Strip** with end alignment notches.
-- **Smart Auto-Bridges & Manual Bridges:** Automatic floating-island detection and bridging, plus clickable Blueprint mode to place custom bridges anywhere.
-- **Multi-Layer Photo Stencils (1–3 Layers):** Convert any photo or logo into registered multi-color stencil plates with corner alignment marks.
+![Multi-AI Art Studio & 4-Layer Banksy](banners/banner_2_multi_ai_banksy.jpg)
 
-### 2. 3D Block-Print & Fabric Stamp Mode
-- **Automatic X-Mirroring:** Text, icons, and logos are automatically mirrored so printed T-shirts, tote bags, and cards read correctly.
-- **Contour-Cut Anti-Smudge Base or Full Plate:** Trim excess background around your artwork to prevent unwanted ink transfer onto fabric.
-- **Support-Free Snap-Fit Ergonomic Handles:** Choose a Center Knob or T-Shirt Grip Bar printed flat as a separate snap-fit part with a recessed socket on the stamp back.
-- **Keyed Alignment Ring / Registration Jig:** Optional matching placement frame for repeatable multi-pass or centered T-shirt stamping.
+- **6 AI Providers Built In:** Generate stencil-ready art from a text prompt or convert any uploaded photo into crisp line art using **free Cloudflare FLUX.1-schnell / FLUX.2 Klein**, **Local Ollama** (100% private), **Google Gemini**, **OpenAI**, **OpenRouter**, or **Hugging Face**.
+- **Native OrcaSlicer Configuration:** Manage your AI provider, API key, model, and export folder cleanly under **Plugins -> Configuration**.
+- **4-Layer Banksy Multi-Color Separation:** Automatically split artwork into 1–4 registered stencil plates with corner alignment crosshairs and an `All / L1–L4` live layer switcher.
+- **Interactive Bridge Editor:** Click directly on the 2D blueprint to place manual bridges on any specific layer, track floating islands in real time, and undo the last bridge in one click.
+- **My Art Library:** Save, reuse, compare Original vs. AI, copy prompts, and download generated PNGs anytime.
 
-### 3. Bullet Journal & Pen-Trace Drawing Cards Mode
-- **Ultrathin 0.7 mm Stationery Cards:** Designed for fine-liner pens and planners in Arch, Kawaii Toast, and Bookmark shapes.
-- **Pen-Trace Slot Converter:** Automatically converts solid icons, text, and uploaded logos into calibrated pen-traceable dashed outline slots (0.9–2.0 mm width) with micro-bridges.
-- **6 Built-In Planner Templates:** Bullet Journal Master, Kawaii Bear, Dream Unicorn, Geometric Shapes, Weekly Tracker, and Decoupage Damask.
-- **Optional Discbound Side Punch:** Add standard 25.4 mm-pitch discbound slots to clip your stencil cards directly into Happy Planner or discbound notebooks.
+---
 
-### 4. Studio-Grade Preview, Typography & Workflow
-- **Installed System Fonts Scanner + Custom Upload:** Automatically scans your OS fonts, supports uploading any `.TTF` / `.OTF` font, and includes 4 built-in vector fonts with full international accent support.
-- **Hardware-Accelerated WebGL 3D + Retina SVG 2D Preview:** Orbit, inspect Front/Back/Iso views, toggle live build-plate grid, and preview artwork on realistic surfaces (White/Black T-Shirt, Dotted Notebook Paper, Concrete, Coffee Foam, and Wood/MDF).
-- **36 Built-In Vector Icons:** Including Damask, Botanical Leaf, Vintage Stamp, Kawaii Bear, Geometric Wolf, Coffee Bean, and more.
+## Cookie Cutters + Embosser Stamps & Curved Mug Wraps
+
+![Cookie Cutters & Curved Wraps](banners/banner_3_cookie_cutter_curved.jpg)
+
+- **2-in-1 Cookie Cutter + Embosser Stamp:** Create a tapered cutting-edge rim paired with a recessed embosser stamp and ergonomic handle — printed flat with zero supports for cookies, fondant, and polymer clay.
+- **Curved Cylindrical Mug Wraps (`Ø 55–160 mm`):** Conformally wrap any stencil around mugs, tumblers, bottles, and candles with silky-smooth circular geometry.
+- **Seamless Tile Repeat:** Generate interlocking repeatable stencil tiles for walls, furniture, and decoupage borders.
+
+---
+
+## 3D Fabric Stamps, Bullet Journal Cards & Clean `.3MF` Workflow
+
+![3D Stamps, Planner Cards & Clean .3MF](banners/banner_4_stamps_planner_workflow.jpg)
+
+- **3D Block-Print & Fabric Stamps:** Automatic X-mirroring, anti-smudge Contour-Cut base, support-free snap-fit Center Knob or T-Shirt Grip Bar handles, and optional Keyed Registration Jig.
+- **Bullet Journal & Pen-Trace Drawing Cards:** Ultrathin `0.7 mm` Arch, Kawaii Toast, and Bookmark cards with calibrated Pen-Trace dashed outline slots (`0.9–2.0 mm`), 6 built-in planner templates, and optional `25.4 mm` discbound side punch.
+- **Installed System Fonts + Custom `.TTF`/`.OTF` Upload:** Full international accent support, curved arc text (`±180°`), letter spacing, and 36 built-in vector icons.
 - **7-Language Interface:** English, Português, Español, Deutsch, Français, 中文, and 日本語.
-- **Flexible Export:** Export 100% printer-preserving multi-object `.3MF`, `.STL`, or `.SVG`, with optional custom export folder and dynamic slicing tips.
+- **Printer-Preserving Export:** Watertight (`0` open edges) multi-object `.3MF`, binary `.STL`, and vector `.SVG` that never overwrite your active OrcaSlicer printer or filament profile.
 
 ---
 
 ## Installation
 
-1. Open **OrcaSlicer 2.5+** and open **Orca Cloud** (or **Extensions → Plugins**).
-2. Search for **Orca Stencil Studio** and click **Install**.
-3. Launch **Orca Stencil Studio** from your Plugins menu or right-hand studio dock.
+1. Open **OrcaSlicer 2.5+** and open **Orca Cloud** (or **Plugins -> Install Plugin**).
+2. Search for **Orca Stencil Studio** and click **Install** (or install `orca_stencil_studio_any.py` directly).
+3. Launch **Orca Stencil Studio** from the **Plugins** menu.
+4. *(Optional)* To enable AI artwork generation, open **Plugins -> Configuration -> Orca Stencil Studio** and choose any of the 6 supported providers (including free Cloudflare Workers AI or Local Ollama).
 
 ---
 
-## Support SevenLabs 3D
-
-If this plugin saves you time or helps power your 3D printing projects, consider supporting future free updates on Ko-fi:
-
-[Support SevenLabs 3D on Ko-fi](https://ko-fi.com/sevenlabs3d)
+Enjoying Orca Stencil Studio? Support future free SevenLabs 3D plugins on Ko-fi: [ko-fi.com/sevenlabs3d](https://ko-fi.com/sevenlabs3d)

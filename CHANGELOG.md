@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.0.0] - 2027-01-01
+
+### Added
+- **Built-In Multi-AI Art Studio:** Generate stencil-ready artwork from text prompts or restyle uploaded photos into crisp line art using 6 providers — free Cloudflare FLUX.1-schnell and FLUX.2 Klein, Local Ollama, Google Gemini, OpenAI, OpenRouter, and Hugging Face.
+- **Native Plugin Configuration:** Manage AI provider settings, API keys, models, and your default export folder directly inside OrcaSlicer's **Plugins -> Configuration** window.
+- **My Art Library & Prompt Presets:** Includes 12 one-click craft prompt presets, Original vs. AI preview toggle, prompt copy, PNG download, and a saved local art library.
+- **Cookie Cutter + Embosser Stamp (2-in-1 Mode):** Fourth dedicated studio mode generating a tapered cutting-edge cutter paired with a matching embosser stamp and ergonomic grip handle.
+- **Curved Cylindrical Mug Wraps & Tile Repeat:** Wrap stencils smoothly around mugs, tumblers, and bottles (`55–160 mm` diameter) or generate repeatable tiled stencil patterns.
+- **4-Layer Banksy Multi-Color Stencils:** Expanded multi-layer separation up to 4 registered plates with corner alignment marks and an `All / L1–L4` preview switcher.
+- **Upgraded Interactive Bridge Editor:** Target individual stencil layers when placing manual bridges, view live floating-island counts, and undo the last bridge with one click.
+- **Full 7-Language Parity:** All new v3.0 features, presets, and configuration panels translated across English, Português, Español, Deutsch, Français, 中文, and 日本語.
+
+### Fixed
+- Improved curved stencil geometry smoothness for clean circular arcs on mugs and tumblers.
+- Resolved theme-switching stability issues when toggling between Light and Dark modes.
+- Added upfront permission requests during plugin activation for a cleaner first-run experience in OrcaSlicer 2.5+.
+
 ## [2.0.0] - 2026-12-27
 
 ### Added

@@ -2,6 +2,7 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #   "numpy>=1.26.0",
+#   "pillow>=11.0.0",
 #   "shapely>=2.0.0",
 #   "contourpy>=1.2.0",
 #   "fonttools>=4.69.1",
@@ -9,13 +10,13 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "Orca Stencil Studio"
-# version = "2.0.0"
-# description = "All-in-One 3D Stencil, T-Shirt Block-Print Stamp & Bullet Journal Pen-Trace Card Studio for OrcaSlicer 2.5+"
+# version = "3.0.0"
+# description = "Multi-AI 3D Stencil, Banksy Multi-Layer, Cookie Cutter + Embosser 2-in-1, Curved Mug Stencil, 3D Fabric Stamp & Planner Studio for OrcaSlicer 2.5+"
 # author = "SevenLabs 3D (@sevenlabs3d)"
 # ///
 # -*- coding: utf-8 -*-
 """
-Orca Stencil Studio v2.0.0 (by SevenLabs 3D)
+Orca Stencil Studio v3.0.0 (by SevenLabs 3D)
 100% Offline: numpy + shapely + contourpy + fonttools
 - 3 Studio Product Modes:
   1. Classic Stencil (0.9mm Flexible Spray Pro, Coffee/Latte, 1.8mm Decoupage Texture Paste)
@@ -34,14 +35,22 @@ import io
 import json
 import math
 import os
+import pathlib
 import re
 import struct
+import threading
 import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 import xml.etree.ElementTree  # noqa: F401
 import zipfile
 import zlib
 from typing import Any, Dict, List, Optional, Tuple
+
+from PIL import Image, ImageOps
 
 import numpy as np
 import numpy.ma  # noqa: F401
@@ -73,7 +82,7 @@ except Exception:
 
 PLUGIN_ID = "orca_stencil_studio"
 PLUGIN_NAME = "Orca Stencil Studio"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "3.0.0"
 PLUGIN_AUTHOR = "SevenLabs 3D (@sevenlabs3d)"
 
 # Vector Stroke Font (Full Latin Accents + Cedilla + Punctuation)
@@ -1710,6 +1719,22 @@ def _build_plate_poly_v2(
         bh = max(h, 130.0)
         plate = _rounded_rect(-bw * 0.5, -bh * 0.5, bw * 0.5, bh * 0.5, min(corner_r, 7.0))
         safe = _shp_box(-bw * 0.48, -bh * 0.48, bw * 0.48, bh * 0.48)
+    elif shape == "tile_repeat":
+        # Seamless Modular Repeat Wall / Tile Stencil with 4-side keyed registration notches
+        s = max(w, h)
+        plate = _rounded_rect(-s * 0.5, -s * 0.5, s * 0.5, s * 0.5, min(corner_r, 3.0))
+        notches = [
+            _ShpPolygon([(-s * 0.5 - 1.0, -4.0), (-s * 0.5 + 5.0, 0.0), (-s * 0.5 - 1.0, 4.0)]),
+            _ShpPolygon([(s * 0.5 + 1.0, -4.0), (s * 0.5 - 5.0, 0.0), (s * 0.5 + 1.0, 4.0)]),
+            _ShpPolygon([(-4.0, s * 0.5 + 1.0), (0.0, s * 0.5 - 5.0), (4.0, s * 0.5 + 1.0)]),
+            _ShpPolygon([(-4.0, -s * 0.5 - 1.0), (0.0, -s * 0.5 + 5.0), (4.0, -s * 0.5 - 1.0)]),
+        ]
+        plate = plate.difference(_shp_unary_union(notches)).buffer(0)
+        safe = _shp_box(-s * 0.5 + 7.5, -s * 0.5 + 7.5, s * 0.5 - 7.5, s * 0.5 - 7.5)
+    elif shape == "curved_wrap":
+        # Curved Cylindrical Wrap Stencil for Mugs / Bottles / Tumblers
+        plate = _rounded_rect(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5, min(corner_r, 4.0))
+        safe = _shp_box(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5)
     else:  # rect
         plate = _rounded_rect(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5, corner_r)
         safe = _shp_box(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5)
@@ -1885,8 +1910,9 @@ def _render_2d_svg_preview(
     stamp_base: Optional[Any] = None,
 ) -> Tuple[str, Dict[str, float]]:
     W = H = 400.0
-    ld0 = layers_data[min(active_layer, len(layers_data) - 1)]
-    ref_poly = stamp_base if (product_mode == "stamp" and stamp_base is not None) else ld0["plate_poly"]
+    safe_idx = 0 if active_layer < 0 else min(active_layer, len(layers_data) - 1)
+    ld0 = layers_data[safe_idx]
+    ref_poly = stamp_base if (product_mode in ("stamp", "cutter") and stamp_base is not None) else ld0["plate_poly"]
     minx, miny, maxx, maxy = ref_poly.bounds
     pw = max(10.0, maxx - minx)
     ph = max(10.0, maxy - miny)
@@ -1956,23 +1982,42 @@ def _render_2d_svg_preview(
             d_c = _poly_to_svg_d(art_g, sx, sy)
             if d_c:
                 body.append(f'<path d="{d_c}" fill="{ink}" fill-rule="evenodd" filter="url(#pasteSh)" opacity="0.93"/>')
-        else:  # concrete
+        elif product_mode == "cutter" and stamp_base is not None:
+            # Baked Cookie / Fondant Mockup for Cookie Cutter + Embosser 2-in-1
+            body.append(f'<rect width="{W}" height="{H}" fill="#1e293b"/>')
+            d_cookie = _poly_to_svg_d(stamp_base, sx, sy)
+            if d_cookie:
+                body.append(f'<path d="{d_cookie}" fill="url(#cookieGrad)" stroke="#92400e" stroke-width="2.5" fill-rule="evenodd" filter="url(#sh)"/>')
+            if stamp_art_unmirrored is not None:
+                d_emb = _poly_to_svg_d(stamp_art_unmirrored, sx, sy)
+                if d_emb:
+                    body.append(f'<path d="{d_emb}" fill="#b45309" stroke="#78350f" stroke-width="0.8" fill-rule="evenodd" opacity="0.72"/>')
+        else:  # concrete / multi-layer Banksy composite
             body.append(f'<rect width="{W}" height="{H}" fill="url(#concGrad)"/>')
-            paint_cols = ["#f8fafc", "#94a3b8", "#334155"]
+            # Rich 4-tone Banksy palette (Dark, Mid, Accent, Highlight)
+            paint_cols = ["#0f172a", "#0284c7", "#ef4444", "#f8fafc"]
             if product_mode == "stamp" and stamp_art_unmirrored is not None:
                 d_c = _poly_to_svg_d(stamp_art_unmirrored, sx, sy)
                 if d_c:
                     body.append(f'<path d="{d_c}" fill="#111827" fill-rule="evenodd" opacity="0.92"/>')
             else:
-                for li, ld in reversed(list(enumerate(layers_data))):
+                iter_list = [(safe_idx, ld0)] if (active_layer >= 0 and len(layers_data) > 1) else list(reversed(list(enumerate(layers_data))))
+                for li, ld in iter_list:
                     d_c = _poly_to_svg_d(ld.get("cut_final"), sx, sy)
                     if d_c:
-                        body.append(f'<path d="{d_c}" fill="{paint_cols[li % 3]}" fill-rule="evenodd" opacity="0.90"/>')
+                        col = "#f8fafc" if len(layers_data) == 1 else paint_cols[li % 4]
+                        body.append(f'<path d="{d_c}" fill="{col}" fill-rule="evenodd" opacity="0.92"/>')
     else:
         # Blueprint / Cut CAD View
         body.append(f'<rect width="{W}" height="{H}" fill="#0f172a"/>')
         body.append('<rect width="400" height="400" fill="url(#cadGrid)"/>')
-        if product_mode == "stamp" and stamp_base is not None:
+        if product_mode == "cutter" and stamp_base is not None:
+            d_b = _poly_to_svg_d(stamp_base, sx, sy)
+            body.append(f'<path d="{d_b}" fill="rgba(14,165,233,0.18)" stroke="#38bdf8" stroke-width="2.2" fill-rule="evenodd" filter="url(#sh)"/>')
+            if stamp_art_unmirrored is not None:
+                d_a = _poly_to_svg_d(stamp_art_unmirrored, sx, sy)
+                body.append(f'<path d="{d_a}" fill="#f59e0b" stroke="#fef3c7" stroke-width="0.8" fill-rule="evenodd"/>')
+        elif product_mode == "stamp" and stamp_base is not None:
             d_b = _poly_to_svg_d(stamp_base, sx, sy)
             body.append(f'<path d="{d_b}" fill="#9a3412" stroke="#fdba74" stroke-width="1.2" fill-rule="evenodd" filter="url(#sh)"/>')
             if stamp_art_unmirrored is not None:
@@ -1993,7 +2038,7 @@ def _render_2d_svg_preview(
         f'<filter id="pasteSh" x="-8%" y="-8%" width="120%" height="120%"><feDropShadow dx="1" dy="1.8" stdDeviation="1.2" flood-color="#000" flood-opacity="0.35"/></filter>'
         f'<linearGradient id="concGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#78716c"/><stop offset="100%" stop-color="#57534e"/></linearGradient>'
         f'<linearGradient id="woodGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#c69c6d"/><stop offset="100%" stop-color="#9c6f44"/></linearGradient>'
-        f'<radialGradient id="latteGrad" cx="45%" cy="40%" r="60%"><stop offset="0%" stop-color="#f5e6d3"/><stop offset="100%" stop-color="#d6b28d"/></radialGradient>'
+        f'<radialGradient id="latteGrad" cx="45%" cy="40%" r="60%"><stop offset="0%" stop-color="#f5e6d3"/><stop offset="100%" stop-color="#d6b28d"/></radialGradient><radialGradient id="cookieGrad" cx="42%" cy="38%" r="65%"><stop offset="0%" stop-color="#f5c97b"/><stop offset="100%" stop-color="#d98a36"/></radialGradient>'
         f'<pattern id="dotGrid" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="1.1" fill="#cbd5e1"/></pattern>'
         f'<pattern id="cadGrid" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M 20 0 L 0 0 0 20" fill="none" stroke="rgba(148,163,184,0.12)" stroke-width="0.7"/></pattern>'
         f'</defs>'
@@ -2021,6 +2066,928 @@ def _pack_preview_3d_v2(parts: List[Tuple[str, np.ndarray, np.ndarray, str]], be
 # ---------------------------------------------------------------------------
 # Main Engine Class (v2.0.0)
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# v3.0.0: Curved Cylindrical Wrap Stencil Bender (0 Supports, 0 Open Edges)
+# ---------------------------------------------------------------------------
+def _extrude_curved_stencil(geom: Any, thickness: float, cyl_diam_mm: float = 82.0) -> Tuple[np.ndarray, np.ndarray]:
+    """Segmentize and bend a 2D stencil cleanly onto a vertical standing cylinder arc.
+
+    Stands vertically on the build plate (Z = y - y_min) so it prints 100% support-free
+    with 0 open edges and exact mug/bottle/tumbler curvature.
+    """
+    radius = max(25.0, float(cyl_diam_mm) * 0.5)
+    # Segmentize geometry finely so curved triangles stay silky smooth along X
+    try:
+        g_seg = geom.segmentize(5.0)
+    except Exception:
+        g_seg = geom
+    v_flat, t_flat = _extrude_poly_2d(g_seg, 0.0, thickness)
+    if len(v_flat) == 0 or len(t_flat) == 0:
+        return v_flat, t_flat
+
+    # Subdivide long triangles along X so faces hug the cylinder arc smoothly (0 open edges)
+    verts = v_flat.astype(np.float64)
+    tris = t_flat.astype(np.int32)
+    for _ in range(4):
+        p0 = verts[tris[:, 0]]
+        p1 = verts[tris[:, 1]]
+        p2 = verts[tris[:, 2]]
+        dx = np.maximum(np.abs(p0[:, 0] - p1[:, 0]), np.maximum(np.abs(p1[:, 0] - p2[:, 0]), np.abs(p2[:, 0] - p0[:, 0])))
+        if float(dx.max()) <= 3.8 or len(tris) > 25000:
+            break
+        # Uniform 1-to-4 midpoint split keeps mesh 100% conformal (0 T-junctions, 0 open edges!)
+        edge_map: Dict[Tuple[int, int], int] = {}
+        new_verts = verts.tolist()
+        new_tris: List[Tuple[int, int, int]] = []
+        def _mid(a: int, b: int) -> int:
+            k = (a, b) if a < b else (b, a)
+            idx = edge_map.get(k)
+            if idx is None:
+                va, vb = verts[a], verts[b]
+                idx = len(new_verts)
+                new_verts.append([(va[0] + vb[0]) * 0.5, (va[1] + vb[1]) * 0.5, (va[2] + vb[2]) * 0.5])
+                edge_map[k] = idx
+            return idx
+        for a, b, c in tris.tolist():
+            ab = _mid(a, b)
+            bc = _mid(b, c)
+            ca = _mid(c, a)
+            new_tris.append((a, ab, ca))
+            new_tris.append((ab, b, bc))
+            new_tris.append((ca, bc, c))
+            new_tris.append((ab, bc, ca))
+        verts = np.asarray(new_verts, dtype=np.float64)
+        tris = np.asarray(new_tris, dtype=np.int32)
+
+    # Map (x, y, z) -> vertical standing cylinder arc:
+    # theta = x / R, r_v = R + z, X = r_v * sin(theta), Y = r_v * cos(theta) - R, Z = y - y_min
+    theta = verts[:, 0] / radius
+    r_v = radius + verts[:, 2]
+    y_min = float(verts[:, 1].min())
+    out_v = np.empty_like(verts)
+    out_v[:, 0] = r_v * np.sin(theta)
+    out_v[:, 1] = r_v * np.cos(theta) - radius
+    out_v[:, 2] = verts[:, 1] - y_min
+    # Jacobian det of (x,y,z)->(X,Y,Z) is -r_v/R < 0 (orientation flips), so swap tri winding to keep outward normals!
+    out_t = tris[:, [0, 2, 1]].astype(np.int32)
+    return out_v.astype(np.float32), out_t
+
+
+# ---------------------------------------------------------------------------
+# v3.0.0: Cookie Cutter + Matching Embosser Stamp 2-in-1 Builder (0 Open Edges)
+# ---------------------------------------------------------------------------
+def _build_cookie_cutter_parts(
+    art_poly: Optional[Any],
+    fallback_plate: _ShpPolygon,
+    cutter_height_mm: float = 14.0,
+    cutter_margin_mm: float = 4.0,
+    cutter_clearance_mm: float = 0.9,
+    emboss_depth_mm: float = 2.4,
+    cutter_mirror: bool = True,
+    cutter_handle: str = "knob",
+) -> Dict[str, Any]:
+    """Build a matched 2-in-1 Cookie Cutter (blade up, 0 supports) + Embosser Stamp."""
+    if art_poly is None or art_poly.is_empty:
+        art_poly = _build_icon_poly("heart", 52.0)
+
+    # Create one cohesive outer contour wrapping the artwork
+    hull_base = art_poly.buffer(max(2.0, cutter_margin_mm), join_style=1, quad_segs=16).buffer(0)
+    polys = _iter_polys(hull_base)
+    if len(polys) > 1:
+        # Connect disjoint islands softly so it forms 1 continuous cutter outline
+        hull_base = hull_base.buffer(4.5, join_style=1).buffer(-4.5, join_style=1).buffer(0)
+        polys = _iter_polys(hull_base)
+        if len(polys) > 1:
+            hull_base = hull_base.convex_hull.buffer(2.0, join_style=1).buffer(0)
+    # Fill any interior holes in the outer cutter silhouette so the cutter is a solid closed loop
+    outer_polys = [_ShpPolygon(p.exterior) for p in _iter_polys(hull_base)]
+    outer_poly = _shp_unary_union(outer_polys).buffer(0)
+    if outer_poly.is_empty:
+        outer_poly = fallback_plate
+
+    ox0, oy0, ox1, oy1 = outer_poly.bounds
+    ocx, ocy = (ox0 + ox1) * 0.5, (oy0 + oy1) * 0.5
+    outer_poly = _shp_translate(outer_poly, xoff=-ocx, yoff=-ocy)
+    art_centered = _shp_translate(art_poly, xoff=-ocx, yoff=-ocy)
+
+    # Part 1: Chiseled-Blade Cookie Cutter (prints blade UP, 0 supports)
+    h_tot = float(np.clip(cutter_height_mm, 10.0, 22.0))
+    flange_h = 2.6
+    blade_h = 3.2
+    wall_top = max(flange_h + 2.0, h_tot - blade_h)
+
+    ring_flange = outer_poly.buffer(3.4, join_style=1).difference(outer_poly).buffer(0)
+    ring_wall = outer_poly.buffer(1.65, join_style=1).difference(outer_poly).buffer(0)
+    ring_blade = outer_poly.buffer(0.85, join_style=1).difference(outer_poly).buffer(0)
+
+    vf, tf = _extrude_poly_2d(ring_flange, 0.0, flange_h)
+    vw, tw = _extrude_poly_2d(ring_wall, flange_h, wall_top)
+    vb, tb = _extrude_poly_2d(ring_blade, wall_top, h_tot)
+    vc_all, tc_all = _merge_meshes([(vf, tf), (vw, tw), (vb, tb)])
+
+    # Part 2: Matching Embosser Stamp (inset by cutter_clearance_mm so it glides inside cutter!)
+    clr = float(np.clip(cutter_clearance_mm, 0.5, 2.2))
+    emb_base_poly = outer_poly.buffer(-clr, join_style=1).buffer(0)
+    if emb_base_poly.is_empty or emb_base_poly.area < 40.0:
+        emb_base_poly = outer_poly.buffer(-0.4, join_style=1).buffer(0)
+    art_emb = _shp_scale(art_centered, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0)) if cutter_mirror else art_centered
+    art_emb = art_emb.intersection(emb_base_poly.buffer(-0.8)).buffer(0)
+
+    bw_c = (outer_poly.bounds[2] - outer_poly.bounds[0]) + 7.0
+    shift_emb = bw_c + 10.0
+    emb_base_sh = _shp_translate(emb_base_poly, xoff=shift_emb)
+    art_emb_sh = _shp_translate(art_emb, xoff=shift_emb)
+
+    base_th = 2.4
+    rel_h = float(np.clip(emboss_depth_mm, 1.4, 4.0))
+    ve_b, te_b = _extrude_poly_2d(emb_base_sh, 0.0, base_th)
+    emb_meshes = [(ve_b, te_b)]
+    if art_emb_sh is not None and not art_emb_sh.is_empty:
+        ve_r, te_r = _extrude_poly_2d(art_emb_sh, base_th, base_th + rel_h)
+        if len(te_r) > 0:
+            emb_meshes.append((ve_r, te_r))
+    ve_all, te_all = _merge_meshes(emb_meshes)
+
+    parts: List[Tuple[str, np.ndarray, np.ndarray, str]] = [
+        ("Cookie_Cutter", vc_all, tc_all, "#0ea5e9"),
+        ("Cookie_Embosser", ve_all, te_all, "#f59e0b"),
+    ]
+
+    # Optional support-free snap/glue knob handle printed beside the embosser
+    if cutter_handle == "knob":
+        hx = shift_emb + (outer_poly.bounds[2] - outer_poly.bounds[0]) * 0.5 + 18.0
+        knob_base = _ShpPoint(hx, 0.0).buffer(11.0, quad_segs=24)
+        knob_neck = _ShpPoint(hx, 0.0).buffer(6.8, quad_segs=20)
+        knob_top = _ShpPoint(hx, 0.0).buffer(10.0, quad_segs=24)
+        vk1, tk1 = _extrude_poly_2d(knob_base, 0.0, 3.0)
+        vk2, tk2 = _extrude_poly_2d(knob_neck, 3.0, 12.0)
+        vk3, tk3 = _extrude_poly_2d(knob_top, 12.0, 16.5)
+        vk_all, tk_all = _merge_meshes([(vk1, tk1), (vk2, tk2), (vk3, tk3)])
+        parts.append(("Embosser_Handle", vk_all, tk_all, "#64748b"))
+
+    return {
+        "parts": parts,
+        "outer_poly": outer_poly,
+        "emb_base_poly": emb_base_poly,
+        "art_unmirrored": art_centered,
+    }
+
+
+# ---------------------------------------------------------------------------
+# v3.0.0: Config Store, Upfront Permissions, Multi-AI Engine & Personal Library
+# ---------------------------------------------------------------------------
+AI_NETWORK_URLS: List[str] = [
+    "https://api.cloudflare.com",
+    "https://image.pollinations.ai",
+    "https://gen.pollinations.ai",
+    "https://router.huggingface.co",
+    "https://api-inference.huggingface.co",
+    "https://generativelanguage.googleapis.com",
+    "https://api.openai.com",
+    "http://127.0.0.1",
+    "http://localhost",
+]
+
+_CFG_PATH = pathlib.Path(os.path.expanduser("~")) / ".orca_stencil_studio_cfg.json"
+_LIB_DIR = pathlib.Path(os.path.expanduser("~")) / ".orca_stencil_studio_library"
+
+_DEFAULT_CFG: Dict[str, Any] = {
+    "theme": "auto",
+    "lang": "auto",
+    "ai_provider": "cloudflare",
+    "cf_account_id": "",
+    "cf_api_token": "",
+    "cf_model": "@cf/black-forest-labs/flux-1-schnell",
+    "cf_img2img_model": "@cf/black-forest-labs/flux-2-klein-4b",
+    "ollama_url": "http://127.0.0.1:11434",
+    "ollama_model": "x/flux2-klein:4b",
+    "gemini_api_key": "",
+    "gemini_model": "imagen-3.0-generate-002",
+    "openai_api_key": "",
+    "openai_model": "gpt-image-1",
+    "pollinations_api_key": "",
+    "pollinations_model": "flux",
+    "hf_token": "",
+    "hf_model": "black-forest-labs/FLUX.1-schnell",
+    "ai_auto_save": False,
+    "ai_save_folder": "",
+    "export_folder": "",
+}
+
+
+class StencilConfigStore:
+    """Merges ~/.orca_stencil_studio_cfg.json, orca_plugins/config.json, and all bound capabilities."""
+
+    def __init__(self) -> None:
+        self._caps: List[Any] = []
+
+    def bind_cap(self, cap: Any) -> None:
+        if cap is not None and cap not in self._caps:
+            self._caps.append(cap)
+
+    def _orca_config_json_path(self) -> Optional[pathlib.Path]:
+        candidates: List[pathlib.Path] = []
+        try:
+            here = pathlib.Path(__file__).resolve()
+            for anc in here.parents:
+                if anc.name == "orca_plugins":
+                    candidates.append(anc / "config.json")
+                    break
+        except Exception:
+            pass
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(pathlib.Path(appdata) / "OrcaSlicer" / "orca_plugins" / "config.json")
+        home = pathlib.Path(os.path.expanduser("~"))
+        candidates.append(home / ".config" / "OrcaSlicer" / "orca_plugins" / "config.json")
+        candidates.append(home / "Library" / "Application Support" / "OrcaSlicer" / "orca_plugins" / "config.json")
+        for c in candidates:
+            try:
+                if c.is_file():
+                    return c
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _merge_dict(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
+        for k, v in src.items():
+            if k not in _DEFAULT_CFG:
+                continue
+            if isinstance(v, str):
+                if v.strip() or not str(dst.get(k) or "").strip():
+                    dst[k] = v.strip()
+            elif v is not None:
+                dst[k] = v
+
+    def load(self) -> Dict[str, Any]:
+        cfg = dict(_DEFAULT_CFG)
+        # 1. Local fallback file
+        try:
+            if _CFG_PATH.is_file():
+                self._merge_dict(cfg, json.loads(_CFG_PATH.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+        # 2. OrcaSlicer global orca_plugins/config.json (shares Script <-> Pages)
+        try:
+            cpath = self._orca_config_json_path()
+            if cpath and cpath.is_file():
+                raw = json.loads(cpath.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        kl = str(k).lower()
+                        if "stencil_studio" in kl or "stencil studio" in kl:
+                            payload = v.get("config") if isinstance(v, dict) and isinstance(v.get("config"), dict) else v
+                            if isinstance(payload, dict):
+                                self._merge_dict(cfg, payload)
+        except Exception:
+            pass
+        # 3. Bound capabilities get_config()
+        for cap in list(self._caps):
+            try:
+                if hasattr(cap, "get_config"):
+                    raw_s = cap.get_config()
+                    if isinstance(raw_s, str) and raw_s.strip():
+                        parsed = json.loads(raw_s)
+                        if isinstance(parsed, dict):
+                            self._merge_dict(cfg, parsed)
+            except Exception:
+                pass
+        return cfg
+
+    def save(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self.load()
+        self._merge_dict(cfg, updates)
+        try:
+            _CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        for cap in list(self._caps):
+            try:
+                if hasattr(cap, "save_config"):
+                    cap.save_config(json.dumps(cfg, ensure_ascii=False))
+            except Exception:
+                pass
+        return cfg
+
+
+_CONFIG_STORE = StencilConfigStore()
+
+
+def _declare_plugin_permissions() -> None:
+    """Declare upfront permissions inside register_capabilities() using OrcaSlicer 2.5+ API."""
+    if not orca or not hasattr(orca, "request_permissions"):
+        return
+    fs_rw: List[str] = [
+        str(_CFG_PATH),
+        str(_LIB_DIR),
+        os.path.join(str(_LIB_DIR), "*"),
+    ]
+    net_urls: List[str] = list(AI_NETWORK_URLS)
+    try:
+        cpath = _CONFIG_STORE._orca_config_json_path()
+        if cpath and cpath.is_file():
+            raw = json.loads(cpath.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                saved: Dict[str, Any] = {}
+                for k, v in raw.items():
+                    kl = str(k).lower()
+                    if "stencil_studio" in kl or "stencil studio" in kl:
+                        payload = v.get("config") if isinstance(v, dict) and isinstance(v.get("config"), dict) else v
+                        if isinstance(payload, dict):
+                            _CONFIG_STORE._merge_dict(saved, payload)
+                for fk in ("ai_save_folder", "export_folder"):
+                    fv = str(saved.get(fk) or "").strip()
+                    if fv:
+                        fs_rw.append(fv)
+                        fs_rw.append(os.path.join(fv, "*"))
+                ol = str(saved.get("ollama_url") or "").strip()
+                if ol.startswith(("http://", "https://")):
+                    ps = urllib.parse.urlsplit(ol)
+                    if ps.scheme and ps.hostname:
+                        orig = f"{ps.scheme}://{ps.hostname}"
+                        if orig not in net_urls:
+                            net_urls.append(orig)
+    except Exception:
+        pass
+
+    def _clean(lst: List[str]) -> List[str]:
+        seen = set()
+        out = []
+        for s in lst:
+            sv = str(s or "").strip()
+            if sv and sv not in seen:
+                seen.add(sv)
+                out.append(sv)
+        return out
+
+    try:
+        orca.request_permissions(
+            fs_readwrite=_clean(fs_rw),
+            network_http=_clean(net_urls),
+            threading=True,
+        )
+    except TypeError:
+        try:
+            orca.request_permissions(network_http=_clean(net_urls), threading=True)
+        except Exception:
+            try:
+                orca.request_permissions(network_http=_clean(net_urls))
+            except Exception:
+                pass
+
+
+def _http_post_json(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int = 90) -> Tuple[bytes, str]:
+    body = json.dumps(payload).encode("utf-8")
+    req_headers = {"Content-Type": "application/json", "User-Agent": f"OrcaStencilStudio/{PLUGIN_VERSION}"}
+    req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), str(resp.headers.get("Content-Type") or "")
+
+
+def _http_post_multipart(
+    url: str,
+    fields: Dict[str, str],
+    files: List[Tuple[str, str, str, bytes]],
+    headers: Dict[str, str],
+    timeout: int = 100,
+) -> Tuple[bytes, str]:
+    boundary = f"----OrcaStencilBoundary{uuid.uuid4().hex}"
+    chunks: List[bytes] = []
+    for k, v in fields.items():
+        chunks.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8"))
+    for field_name, fname, mime, fbytes in files:
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; filename="{fname}"\r\n'
+            f'Content-Type: {mime}\r\n\r\n'.encode("utf-8") + fbytes + b"\r\n"
+        )
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(chunks)
+    req_headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "User-Agent": f"OrcaStencilStudio/{PLUGIN_VERSION}",
+    }
+    req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), str(resp.headers.get("Content-Type") or "")
+
+
+def _png_bytes_to_gray_payload(raw_bytes: bytes, max_dim: int = 220) -> Tuple[str, int, int, str]:
+    """Decode PNG/JPG/WebP bytes via Pillow into (raw_gray_b64, w, h, data_url_png)."""
+    im = Image.open(io.BytesIO(raw_bytes))
+    im = ImageOps.exif_transpose(im)
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        im = Image.alpha_composite(bg, rgba).convert("RGB")
+    else:
+        im = im.convert("RGB")
+    # Save <= 1024px preview PNG
+    im_prev = im.copy()
+    im_prev.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+    pbuf = io.BytesIO()
+    im_prev.save(pbuf, format="PNG", optimize=True)
+    png_b64 = base64.b64encode(pbuf.getvalue()).decode("ascii")
+    # Grayscale tracing buffer <= max_dim
+    im_g = im.convert("L")
+    im_g.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    gw, gh = im_g.size
+    gray_b64 = base64.b64encode(im_g.tobytes()).decode("ascii")
+    return gray_b64, gw, gh, f"data:image/png;base64,{png_b64}"
+
+
+def _build_stencil_ai_prompt(user_prompt: str, ai_style: str = "stencil", is_img2img: bool = False) -> str:
+    core = str(user_prompt or "").strip() or "bold botanical leaf emblem"
+    if ai_style == "banksy":
+        if is_img2img:
+            return (
+                f"Convert this photo into a high-contrast 3-tone Banksy street-art stencil illustration ({core}). "
+                "Use ONLY flat solid black shadows, flat mid-gray midtones, and pure white background highlights. "
+                "Clean bold vector-like shapes, zero background clutter, zero photographic grain or gradients."
+            )
+        return (
+            f"High-contrast 3-tone Banksy street-art stencil illustration of {core}, centered on a pure solid white background. "
+            "Flat solid black shadows, flat mid-gray midtones, pure white highlights, bold graphic silhouette, crisp edges, zero fine noise."
+        )
+    if ai_style == "stamp":
+        if is_img2img:
+            return (
+                f"Convert this photo into a bold vintage black-and-white linocut woodblock stamp illustration ({core}) "
+                "on a pure solid white background. Thick carved solid black ink lines only, zero gray shading, no background clutter."
+            )
+        return (
+            f"Bold vintage linocut woodblock stamp illustration of {core}, centered on a pure solid white background. "
+            "Solid pure black ink shapes and thick clean carved lines, zero gray gradients, no border frame, ideal for 3D rubber stamp."
+        )
+    if ai_style == "icon":
+        if is_img2img:
+            return (
+                f"Convert this image into an ultra-bold minimalist flat black vector icon silhouette ({core}) "
+                "centered on a pure solid white background. Thick cohesive black shapes only, zero thin lines, zero gray shading, zero background clutter."
+            )
+        return (
+            f"Ultra-bold minimalist flat black vector icon silhouette of {core}, centered on a pure solid white background. "
+            "Single cohesive iconic emblem with thick solid black shapes, zero thin lines, zero gray shading, zero background clutter, ideal for 3D-printed stencils and stamps."
+        )
+    if ai_style == "planner":
+        if is_img2img:
+            return (
+                f"Convert this image into a clean bullet journal and stationery pen-trace drawing template ({core}) "
+                "on a pure solid white background. Bold solid black closed outlines arranged neatly for fine-liner pen tracing, zero gray gradients, zero tiny specks."
+            )
+        return (
+            f"Clean bullet journal and stationery pen-trace drawing template of {core}, centered on a pure solid white background. "
+            "Bold solid black closed outlines and cute planner icons/frames arranged neatly for tracing with a fine-liner pen, zero gray gradients, zero tiny specks."
+        )
+    if ai_style == "cutter":
+        if is_img2img:
+            return (
+                f"Convert this photo into a cute bold minimalist black-and-white cookie cutter and embosser line drawing ({core}) "
+                "on a pure solid white background. Thick closed outer silhouette contour with simple bold internal detail lines, zero shading."
+            )
+        return (
+            f"Cute bold minimalist black-and-white cookie cutter illustration of {core}, centered on a pure solid white background. "
+            "Single cohesive thick outer contour with simple bold internal face or detail lines, pure black on pure white, zero shading."
+        )
+    # Default: classic stencil
+    if is_img2img:
+        return (
+            f"Convert this photo into a bold high-contrast black-and-white spray-paint stencil silhouette ({core}) "
+            "on a pure solid white background. Thick connected black shapes, crisp vector edges, zero gray gradients, remove background clutter."
+        )
+    return (
+        f"Bold high-contrast pure black-and-white stencil silhouette of {core}, centered on a pure solid white background. "
+        "Thick connected graphic shapes suitable for 3D-printed spray stencil, crisp edges, zero gray gradients, no thin stray lines."
+    )
+
+
+def _generate_ai_stencil_image(
+    prompt: str,
+    ai_style: str = "stencil",
+    source_png_b64: str = "",
+) -> Tuple[bytes, str]:
+    """Generate or restyle (Img2Img) a stencil/stamp/cutter image using the configured AI provider."""
+    cfg = _CONFIG_STORE.load()
+    provider = str(cfg.get("ai_provider") or "cloudflare").lower().strip()
+    is_i2i = bool(source_png_b64 and source_png_b64.strip())
+    full_prompt = _build_stencil_ai_prompt(prompt, ai_style=ai_style, is_img2img=is_i2i)
+
+    src_bytes = b""
+    if is_i2i:
+        s_clean = source_png_b64.split(",", 1)[1] if "," in source_png_b64 else source_png_b64
+        raw_in = base64.b64decode(s_clean)
+        im_in = Image.open(io.BytesIO(raw_in)).convert("RGB")
+        im_in.thumbnail((480, 480), Image.Resampling.LANCZOS)
+        ibuf = io.BytesIO()
+        im_in.save(ibuf, format="PNG", optimize=True)
+        src_bytes = ibuf.getvalue()
+
+    try:
+        if provider == "cloudflare":
+            acc = str(cfg.get("cf_account_id") or "").strip()
+            tok = str(cfg.get("cf_api_token") or "").strip()
+            if not acc or not tok:
+                raise RuntimeError("Configure Cloudflare Account ID & API Token in Plugins -> Configuration.")
+            if is_i2i:
+                model = str(cfg.get("cf_img2img_model") or "@cf/black-forest-labs/flux-2-klein-4b").strip()
+                url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/run/{model}"
+                data, ctype = _http_post_multipart(
+                    url,
+                    fields={"prompt": full_prompt},
+                    files=[("input_image_0", "source.png", "image/png", src_bytes)],
+                    headers={"Authorization": f"Bearer {tok}"},
+                    timeout=110,
+                )
+            else:
+                model = str(cfg.get("cf_model") or "@cf/black-forest-labs/flux-1-schnell").strip()
+                url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/run/{model}"
+                data, ctype = _http_post_json(
+                    url,
+                    payload={"prompt": full_prompt},
+                    headers={"Authorization": f"Bearer {tok}"},
+                    timeout=90,
+                )
+            if "json" in ctype.lower() or data[:1] == b"{":
+                j = json.loads(data.decode("utf-8", errors="replace"))
+                res_obj = j.get("result") if isinstance(j, dict) else None
+                b64_img = (res_obj.get("image") if isinstance(res_obj, dict) else None) or (j.get("image") if isinstance(j, dict) else None)
+                if not b64_img:
+                    raise RuntimeError(f"Cloudflare response missing image: {str(j)[:200]}")
+                img_bytes = base64.b64decode(b64_img)
+            else:
+                img_bytes = data
+            label = f"Cloudflare Workers AI ({model.split('/')[-1]})"
+
+        elif provider == "ollama":
+            base_url = str(cfg.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/")
+            model = str(cfg.get("ollama_model") or "x/flux2-klein:4b").strip()
+            payload: Dict[str, Any] = {"model": model, "prompt": full_prompt, "stream": False}
+            if is_i2i:
+                payload["images"] = [base64.b64encode(src_bytes).decode("ascii")]
+            data, _ = _http_post_json(f"{base_url}/api/generate", payload=payload, headers={}, timeout=180)
+            j = json.loads(data.decode("utf-8", errors="replace"))
+            b64_img = j.get("image") or (j.get("images")[0] if isinstance(j.get("images"), list) and j["images"] else "")
+            if not b64_img:
+                raise RuntimeError("Local Ollama did not return an image. Ensure an image model like x/flux2-klein:4b is pulled.")
+            img_bytes = base64.b64decode(b64_img)
+            label = f"Local Ollama ({model})"
+
+        elif provider == "gemini":
+            key = str(cfg.get("gemini_api_key") or "").strip()
+            if not key:
+                raise RuntimeError("Configure Google Gemini API Key in Plugins -> Configuration.")
+            if is_i2i:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp-image-generation:generateContent?key={urllib.parse.quote(key)}"
+                payload = {
+                    "contents": [{
+                        "parts": [
+                            {"text": full_prompt},
+                            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(src_bytes).decode("ascii")}},
+                        ]
+                    }],
+                    "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
+                }
+                data, _ = _http_post_json(url, payload=payload, headers={}, timeout=100)
+                j = json.loads(data.decode("utf-8", errors="replace"))
+                b64_img = ""
+                for cand in j.get("candidates") or []:
+                    for part in (cand.get("content") or {}).get("parts") or []:
+                        if isinstance(part.get("inlineData"), dict) and part["inlineData"].get("data"):
+                            b64_img = part["inlineData"]["data"]
+                            break
+                if not b64_img:
+                    raise RuntimeError("Gemini Img2Img returned no image.")
+                img_bytes = base64.b64decode(b64_img)
+                label = "Google Gemini (Img2Img)"
+            else:
+                model = str(cfg.get("gemini_model") or "imagen-3.0-generate-002").strip()
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:predict?key={urllib.parse.quote(key)}"
+                data, _ = _http_post_json(url, payload={"instances": [{"prompt": full_prompt}], "parameters": {"sampleCount": 1}}, headers={}, timeout=90)
+                j = json.loads(data.decode("utf-8", errors="replace"))
+                preds = j.get("predictions") or []
+                if not preds or not preds[0].get("bytesBase64Encoded"):
+                    raise RuntimeError("Gemini Imagen returned no image.")
+                img_bytes = base64.b64decode(preds[0]["bytesBase64Encoded"])
+                label = f"Google Gemini ({model})"
+
+        elif provider == "openai":
+            key = str(cfg.get("openai_api_key") or "").strip()
+            if not key:
+                raise RuntimeError("Configure OpenAI API Key in Plugins -> Configuration.")
+            model = str(cfg.get("openai_model") or "gpt-image-1").strip()
+            if is_i2i:
+                data, _ = _http_post_multipart(
+                    "https://api.openai.com/v1/images/edits",
+                    fields={"model": model, "prompt": full_prompt, "size": "1024x1024"},
+                    files=[("image", "source.png", "image/png", src_bytes)],
+                    headers={"Authorization": f"Bearer {key}"},
+                    timeout=110,
+                )
+            else:
+                data, _ = _http_post_json(
+                    "https://api.openai.com/v1/images/generations",
+                    payload={"model": model, "prompt": full_prompt, "size": "1024x1024"},
+                    headers={"Authorization": f"Bearer {key}"},
+                    timeout=90,
+                )
+            j = json.loads(data.decode("utf-8", errors="replace"))
+            item0 = (j.get("data") or [{}])[0]
+            if item0.get("b64_json"):
+                img_bytes = base64.b64decode(item0["b64_json"])
+            elif item0.get("url"):
+                with urllib.request.urlopen(item0["url"], timeout=45) as r:
+                    img_bytes = r.read()
+            else:
+                raise RuntimeError("OpenAI returned no image data.")
+            label = f"OpenAI ({model})"
+
+        elif provider == "huggingface":
+            tok = str(cfg.get("hf_token") or "").strip()
+            if not tok:
+                raise RuntimeError("Configure Hugging Face Token in Plugins -> Configuration.")
+            model = str(cfg.get("hf_model") or "black-forest-labs/FLUX.1-schnell").strip()
+            url = f"https://router.huggingface.co/hf-inference/models/{model}"
+            img_bytes, _ = _http_post_json(url, payload={"inputs": full_prompt}, headers={"Authorization": f"Bearer {tok}"}, timeout=100)
+            label = f"Hugging Face ({model.split('/')[-1]})"
+
+        else:  # pollinations
+            model = str(cfg.get("pollinations_model") or "flux").strip()
+            key = str(cfg.get("pollinations_api_key") or "").strip()
+            q = urllib.parse.quote(full_prompt)
+            url = f"https://image.pollinations.ai/prompt/{q}?model={urllib.parse.quote(model)}&width=768&height=768&nologo=true"
+            hdrs = {"User-Agent": f"OrcaStencilStudio/{PLUGIN_VERSION}"}
+            if key:
+                hdrs["Authorization"] = f"Bearer {key}"
+            req = urllib.request.Request(url, headers=hdrs, method="GET")
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                img_bytes = resp.read()
+            label = f"Pollinations.ai ({model})"
+
+    except urllib.error.HTTPError as he:
+        err_body = ""
+        try:
+            err_body = he.read().decode("utf-8", errors="replace")[:260]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {he.code} from {provider}: {err_body}") from he
+
+    # Optional AI Auto-Save to folder
+    if cfg.get("ai_auto_save") and str(cfg.get("ai_save_folder") or "").strip():
+        try:
+            save_dir = pathlib.Path(str(cfg["ai_save_folder"]).strip())
+            save_dir.mkdir(parents=True, exist_ok=True)
+            slug = re.sub(r"[^a-z0-9]+", "_", prompt.lower()).strip("_")[:28] or "stencil_ai"
+            out_p = save_dir / f"{slug}_{int(time.time())}.png"
+            out_p.write_bytes(img_bytes)
+        except Exception:
+            pass
+
+    return img_bytes, label
+
+
+class StencilArtLibrary:
+    """Persistent Personal Stencil & Stamp Art Library (~/.orca_stencil_studio_library/)."""
+
+    def __init__(self, lib_dir: Optional[pathlib.Path] = None) -> None:
+        self._dir = lib_dir or _LIB_DIR
+
+    def _index_path(self) -> pathlib.Path:
+        return self._dir / "index.json"
+
+    @staticmethod
+    def _safe_id(tid: str) -> str:
+        return re.sub(r"[^a-z0-9_]+", "", str(tid or "").lower())[:24]
+
+    def list_items(self) -> List[Dict[str, Any]]:
+        try:
+            idx = self._index_path()
+            if not idx.is_file():
+                return []
+            raw = json.loads(idx.read_text(encoding="utf-8"))
+            if not isinstance(raw, list):
+                return []
+            out: List[Dict[str, Any]] = []
+            for it in raw:
+                if not isinstance(it, dict):
+                    continue
+                tid = self._safe_id(it.get("id", ""))
+                fname = os.path.basename(str(it.get("file", "")))
+                fpath = self._dir / fname
+                if tid and fname and fpath.is_file():
+                    turl = ""
+                    try:
+                        with Image.open(fpath) as tim:
+                            tim = tim.convert("RGB")
+                            tim.thumbnail((96, 96), Image.Resampling.LANCZOS)
+                            tbuf = io.BytesIO()
+                            tim.save(tbuf, format="PNG", optimize=True)
+                            turl = "data:image/png;base64," + base64.b64encode(tbuf.getvalue()).decode("ascii")
+                    except Exception:
+                        turl = ""
+                    out.append({
+                        "id": tid,
+                        "name": str(it.get("name") or "Saved Art")[:36],
+                        "style": str(it.get("style") or "stencil"),
+                        "file": fname,
+                        "thumb_url": turl,
+                    })
+            return out
+        except Exception:
+            return []
+
+    def _write_index(self, items: List[Dict[str, Any]]) -> None:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._index_path().write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def save_item(self, name: str, png_b64: str, style: str = "stencil") -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        s_clean = png_b64.split(",", 1)[1] if "," in png_b64 else png_b64
+        raw_bytes = base64.b64decode(s_clean)
+        im = Image.open(io.BytesIO(raw_bytes))
+        im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG", optimize=True)
+        tid = uuid.uuid4().hex[:10]
+        fname = f"art_{tid}.png"
+        (self._dir / fname).write_bytes(buf.getvalue())
+        clean_name = re.sub(r"[\\r\\n\\t]+", " ", str(name or "")).strip()[:36] or "Saved Art"
+        items = self.list_items()
+        entry = {"id": tid, "name": clean_name, "style": str(style or "stencil"), "file": fname}
+        items.insert(0, entry)
+        items = items[:60]
+        self._write_index(items)
+        return entry, items
+
+    def load_item(self, tid: str) -> Optional[Tuple[Dict[str, Any], bytes]]:
+        sid = self._safe_id(tid)
+        for it in self.list_items():
+            if it["id"] == sid:
+                p = self._dir / it["file"]
+                if p.is_file():
+                    return it, p.read_bytes()
+        return None
+
+    def delete_item(self, tid: str) -> List[Dict[str, Any]]:
+        sid = self._safe_id(tid)
+        items = self.list_items()
+        kept = []
+        for it in items:
+            if it["id"] == sid:
+                try:
+                    (self._dir / it["file"]).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            else:
+                kept.append(it)
+        self._write_index(kept)
+        return kept
+
+
+_ART_LIB = StencilArtLibrary()
+
+
+def _render_config_html(cap: Any = None) -> str:
+    if cap is not None:
+        _CONFIG_STORE.bind_cap(cap)
+    cfg_json = json.dumps(_CONFIG_STORE.load(), ensure_ascii=False)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>
+:root{{--bg:#0b1220;--panel:#111a2e;--border:#24324d;--fg:#e6eefc;--muted:#94a3b8;--acc:#22b8ff;--acc2:#0ea5e9;color-scheme:dark;}}
+@media(prefers-color-scheme:light){{:root{{--bg:#f8fafc;--panel:#ffffff;--border:#cbd5e1;--fg:#0f172a;--muted:#475569;--acc:#0284c7;--acc2:#0369a1;color-scheme:light;}}}}
+*{{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}}
+body{{margin:0;padding:14px;background:var(--bg);color:var(--fg);font-size:13px;}}
+.wrap{{max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:12px;}}
+.card{{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;}}
+h2{{margin:0 0 4px 0;font-size:16px;color:var(--acc);}}
+.sub{{margin:0 0 10px 0;color:var(--muted);font-size:12px;}}
+.sec{{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--acc);margin-bottom:8px;}}
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:10px;}}
+@media(max-width:560px){{.grid{{grid-template-columns:1fr;}}}}
+label{{display:block;font-size:11.5px;color:var(--muted);margin-bottom:3px;font-weight:600;}}
+input[type=text],input[type=password],select{{width:100%;padding:7px 9px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12.5px;}}
+.chk{{display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--fg);font-size:12.5px;margin-top:6px;}}
+.bar{{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:4px;}}
+button{{background:var(--acc);color:#fff;border:none;border-radius:7px;padding:8px 18px;font-weight:700;cursor:pointer;font-size:13px;}}
+button:hover{{background:var(--acc2);}}
+.status{{font-size:12px;color:#22c55e;font-weight:600;}}
+.hidden{{display:none;}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h2>Orca Stencil Studio v{PLUGIN_VERSION}</h2>
+    <p class="sub">Multi-AI Stencil, Banksy Multi-Layer, Cookie Cutter + Embosser 2-in-1 &amp; 3D Stamp Studio</p>
+    <div class="grid">
+      <div><label>Theme</label><select id="theme"><option value="auto">Auto</option><option value="dark">Dark</option><option value="light">Light</option></select></div>
+      <div><label>Language</label><select id="lang"><option value="auto">Auto (OrcaSlicer)</option><option value="en">English</option><option value="pt">Português</option><option value="es">Español</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="zh">中文</option><option value="ja">日本語</option></select></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="sec">Multi-AI Stencil &amp; Stamp Provider (Optional)</div>
+    <label>Active AI Provider</label>
+    <select id="ai_provider" style="margin-bottom:10px;">
+      <option value="cloudflare">Cloudflare Workers AI — Free Tier (FLUX.1 + FLUX.2 Klein Img2Img)</option>
+      <option value="ollama">Local Ollama (100% Private &amp; Offline)</option>
+      <option value="gemini">Google Gemini (Imagen 3 + Img2Img)</option>
+      <option value="openai">OpenAI (gpt-image-1)</option>
+      <option value="pollinations">Pollinations.ai</option>
+      <option value="huggingface">Hugging Face Inference</option>
+    </select>
+
+    <div id="p_cloudflare" class="grid">
+      <div><label>Cloudflare Account ID</label><input type="text" id="cf_account_id" placeholder="32-char Account ID"/></div>
+      <div><label>Cloudflare API Token</label><input type="password" id="cf_api_token" placeholder="Workers AI Token"/></div>
+      <div><label>Text-to-Image Model</label><input type="text" id="cf_model"/></div>
+      <div><label>Photo-to-Stencil Img2Img Model</label><input type="text" id="cf_img2img_model"/></div>
+    </div>
+    <div id="p_ollama" class="grid hidden">
+      <div><label>Ollama Server URL</label><input type="text" id="ollama_url"/></div>
+      <div><label>Ollama Image Model</label><input type="text" id="ollama_model"/></div>
+    </div>
+    <div id="p_gemini" class="grid hidden">
+      <div><label>Gemini API Key</label><input type="password" id="gemini_api_key"/></div>
+      <div><label>Imagen Model</label><input type="text" id="gemini_model"/></div>
+    </div>
+    <div id="p_openai" class="grid hidden">
+      <div><label>OpenAI API Key</label><input type="password" id="openai_api_key"/></div>
+      <div><label>Image Model</label><input type="text" id="openai_model"/></div>
+    </div>
+    <div id="p_pollinations" class="grid hidden">
+      <div><label>Pollinations API Key (Optional)</label><input type="password" id="pollinations_api_key"/></div>
+      <div><label>Model</label><input type="text" id="pollinations_model"/></div>
+    </div>
+    <div id="p_huggingface" class="grid hidden">
+      <div><label>Hugging Face Token</label><input type="password" id="hf_token"/></div>
+      <div><label>Model Repo</label><input type="text" id="hf_model"/></div>
+    </div>
+
+    <label class="chk"><input type="checkbox" id="ai_auto_save"/> Auto-save generated AI stencil artwork to folder</label>
+    <input type="text" id="ai_save_folder" placeholder="e.g. C:\\Users\\You\\Pictures\\StencilArt" style="margin-top:6px;"/>
+  </div>
+
+  <div class="card">
+    <div class="sec">3D Export Folder (Optional)</div>
+    <label>Default Export Folder (.3MF / .STL / .SVG)</label>
+    <input type="text" id="export_folder" placeholder="Leave blank for Documents/OrcaSlicer_Exports"/>
+  </div>
+
+  <div class="bar">
+    <span id="status" class="status"></span>
+    <button id="btnSave" type="button">Save Configuration</button>
+  </div>
+</div>
+<script>
+const FALLBACK_CFG = {cfg_json};
+const FIELDS = ["theme","lang","ai_provider","cf_account_id","cf_api_token","cf_model","cf_img2img_model","ollama_url","ollama_model","gemini_api_key","gemini_model","openai_api_key","openai_model","pollinations_api_key","pollinations_model","hf_token","hf_model","ai_save_folder","export_folder"];
+function toggleProv() {{
+  const p = document.getElementById("ai_provider").value;
+  ["cloudflare","ollama","gemini","openai","pollinations","huggingface"].forEach(k => {{
+    document.getElementById("p_" + k).classList.toggle("hidden", k !== p);
+  }});
+}}
+function loadCfg() {{
+  let cfg = Object.assign({{}}, FALLBACK_CFG);
+  try {{
+    if (window.orca && typeof window.orca.getConfig === "function") {{
+      const raw = window.orca.getConfig();
+      const parsed = typeof raw === "string" ? JSON.parse(raw || "{{}}") : (raw || {{}});
+      for (const [k, v] of Object.entries(parsed)) {{
+        if (typeof v === "string") {{ if (v.trim() || !(cfg[k] || "").trim()) cfg[k] = v; }}
+        else if (v !== undefined && v !== null) cfg[k] = v;
+      }}
+    }}
+  }} catch (e) {{}}
+  FIELDS.forEach(id => {{ const el = document.getElementById(id); if (el && cfg[id] !== undefined) el.value = String(cfg[id]); }});
+  document.getElementById("ai_auto_save").checked = !!cfg.ai_auto_save;
+  toggleProv();
+}}
+document.getElementById("ai_provider").addEventListener("change", toggleProv);
+document.getElementById("btnSave").addEventListener("click", () => {{
+  const out = {{}};
+  FIELDS.forEach(id => {{ const el = document.getElementById(id); if (el) out[id] = el.value.trim(); }});
+  out.ai_auto_save = document.getElementById("ai_auto_save").checked;
+  try {{
+    if (window.orca && typeof window.orca.saveConfig === "function") window.orca.saveConfig(out);
+    document.getElementById("status").textContent = "Configuration saved!";
+  }} catch (e) {{
+    document.getElementById("status").textContent = "Error: " + e;
+  }}
+}});
+loadCfg();
+</script>
+</body>
+</html>"""
+
+
 class StencilEngine:
     def __init__(self) -> None:
         self._demo_b64, self._demo_w, self._demo_h = _demo_portrait_gray(96)
@@ -2028,7 +2995,7 @@ class StencilEngine:
     def generate(self, params: Dict[str, Any], for_export: bool = False) -> Dict[str, Any]:
         t0 = time.perf_counter()
         product_mode = str(params.get("product_mode") or "stencil")  # stencil | stamp | planner
-        if product_mode not in ("stencil", "stamp", "planner"):
+        if product_mode not in ("stencil", "stamp", "planner", "cutter"):
             product_mode = "stencil"
         mode = str(params.get("mode") or ("planner" if product_mode == "planner" else "text"))
         plate_shape = str(params.get("plate_shape") or ("arch_card" if product_mode == "planner" else "rect"))
@@ -2069,7 +3036,7 @@ class StencilEngine:
         plate_hex = str(params.get("plate_hex") or ("#ea580c" if product_mode == "stamp" else "#1f6f5c"))
         active_layer = int(params.get("active_layer", 0))
 
-        num_layers = int(np.clip(params.get("photo_layers", 2), 1, 3)) if (mode == "photo" and product_mode == "stencil") else 1
+        num_layers = int(np.clip(params.get("photo_layers", 2), 1, 4)) if (mode == "photo" and product_mode == "stencil") else 1
         reg_marks = (num_layers > 1) or bool(params.get("reg_marks", False))
 
         plate_poly, safe_poly = _build_plate_poly_v2(
@@ -2159,10 +3126,15 @@ class StencilEngine:
                 elif num_layers == 2:
                     cut_layers.append(("Layer1_Dark", _mask_to_cut_poly(gray < max(25.0, thr * 0.68), cw, ch, min_detail_mm)))
                     cut_layers.append(("Layer2_Mid", _mask_to_cut_poly(gray < min(230.0, thr * 1.28), cw, ch, min_detail_mm)))
-                else:
+                elif num_layers == 3:
                     cut_layers.append(("Layer1_Dark", _mask_to_cut_poly(gray < max(25.0, thr * 0.56), cw, ch, min_detail_mm)))
                     cut_layers.append(("Layer2_Mid", _mask_to_cut_poly(gray < thr, cw, ch, min_detail_mm)))
-                    cut_layers.append(("Layer3_Light", _mask_to_cut_poly(gray < min(232.0, thr * 1.38), cw, ch, min_detail_mm)))
+                    cut_layers.append(("Layer3_Highlight", _mask_to_cut_poly(gray < min(232.0, thr * 1.38), cw, ch, min_detail_mm)))
+                else:
+                    cut_layers.append(("Layer1_Dark", _mask_to_cut_poly(gray < max(22.0, thr * 0.48), cw, ch, min_detail_mm)))
+                    cut_layers.append(("Layer2_Mid", _mask_to_cut_poly(gray < max(45.0, thr * 0.85), cw, ch, min_detail_mm)))
+                    cut_layers.append(("Layer3_Accent", _mask_to_cut_poly(gray < min(215.0, thr * 1.18), cw, ch, min_detail_mm)))
+                    cut_layers.append(("Layer4_Highlight", _mask_to_cut_poly(gray < min(238.0, thr * 1.48), cw, ch, min_detail_mm)))
             else:
                 cut_layers.append(("Layer1_Dark", None))
 
@@ -2193,6 +3165,72 @@ class StencilEngine:
         scx, scy = (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5
         if abs(scx) > 0.5 or abs(scy) > 0.5:
             cut_layers = [(nm, _shp_translate(g, xoff=scx, yoff=scy) if (g is not None and not g.is_empty) else g) for nm, g in cut_layers]
+
+        # === BRANCH A0: COOKIE CUTTER + MATCHING EMBOSSER STAMP 2-IN-1 ===
+        if product_mode == "cutter":
+            art_raw = cut_layers[0][1]
+            safe_clip = safe_poly.buffer(-max(3.0, margin * 0.35)).buffer(0)
+            art_clean = art_raw.intersection(safe_clip).buffer(0) if (art_raw is not None and not art_raw.is_empty) else None
+            cc_res = _build_cookie_cutter_parts(
+                art_clean, plate_poly,
+                cutter_height_mm=float(params.get("cutter_height_mm", 14.0)),
+                cutter_margin_mm=float(params.get("cutter_margin_mm", 4.0)),
+                cutter_clearance_mm=float(params.get("cutter_clearance_mm", 0.9)),
+                emboss_depth_mm=float(params.get("emboss_depth_mm", 2.4)),
+                cutter_mirror=bool(params.get("cutter_mirror", True)),
+                cutter_handle=str(params.get("cutter_handle") or "knob"),
+            )
+            parts_3d_col = cc_res["parts"]
+            plates_3d = [(nm, v, t) for nm, v, t, _ in parts_3d_col]
+            total_tris = sum(len(t) for _, _, t in plates_3d)
+            total_oe = sum(_count_open_edges(t) for _, _, t in plates_3d)
+            op = cc_res["outer_poly"]
+            bx0, by0, bx1, by1 = op.bounds
+            sw_mm, sh_mm = bx1 - bx0, by1 - by0
+            all_v = np.vstack([v for _, v, _ in plates_3d])
+            tot_w = float(all_v[:, 0].max() - all_v[:, 0].min())
+            vol_cm3 = (op.area * 2.4 + op.length * 1.4 * float(params.get("cutter_height_mm", 14.0))) / 1000.0 + 4.0
+            grams = round(vol_cm3 * 1.24 * 0.65, 1)
+            est_min = max(14, int(round(grams * 1.6)))
+            fits_bed = (tot_w <= bed_mm - 4.0) and (sh_mm <= bed_mm - 4.0)
+            dummy_ld = [{"name": "Cookie_Cutter", "plate_poly": op, "stencil_2d": op, "cut_final": cc_res["art_unmirrored"] or _ShpPolygon(), "bridges": []}]
+            preview_svg, vp_map = _render_2d_svg_preview(
+                dummy_ld, product_mode="cutter", view_mode=view_mode, surface="concrete",
+                plate_hex=plate_hex, active_layer=0, stamp_art_unmirrored=cc_res["art_unmirrored"], stamp_base=op,
+            )
+            res = {
+                "ok": True,
+                "preview_png": preview_svg,
+                "vp_map": vp_map,
+                "preview_3d": _pack_preview_3d_v2(parts_3d_col, bed_mm=bed_mm),
+                "triangles": int(total_tris),
+                "open_edges": int(total_oe),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "filename": f"orca_cookie_cutter_{mode}_{int(round(sw_mm))}x{int(round(sh_mm))}mm.3mf",
+                "slicing_tip": "Cookie Cutter Tip: Prints blade UP with 0 supports (2-3 walls, food-safe PLA/PETG, wash by hand or use plastic wrap over dough).",
+                "meta": {
+                    "plate_w_mm": round(sw_mm, 1),
+                    "plate_h_mm": round(sh_mm, 1),
+                    "total_w_mm": round(tot_w, 1),
+                    "thickness_mm": round(float(params.get("cutter_height_mm", 14.0)), 1),
+                    "layer_count": len(plates_3d),
+                    "bridge_count": 0,
+                    "floating_islands": 0,
+                    "grams_pla": grams,
+                    "est_min": est_min,
+                    "bed_mm": int(round(bed_mm)),
+                    "fits_bed": fits_bed,
+                },
+            }
+            if for_export:
+                threemf = _pack_3mf_bytes(plates_3d)
+                v_comb, t_comb = _merge_meshes([(v, t) for _, v, t in plates_3d])
+                stl = _pack_stl_bytes(v_comb, t_comb)
+                svg = _pack_svg_str(dummy_ld, plate_hex).encode("utf-8")
+                res["b64_3mf"] = base64.b64encode(threemf).decode("ascii")
+                res["b64_stl"] = base64.b64encode(stl).decode("ascii")
+                res["b64_svg"] = base64.b64encode(svg).decode("ascii")
+            return res
 
         # === BRANCH A: 3D BLOCK-PRINT & FABRIC STAMP MODE ===
         if product_mode == "stamp":
@@ -2276,7 +3314,7 @@ class StencilEngine:
         gap_x = 10.0
         total_w = len(cut_layers) * single_w + (len(cut_layers) - 1) * gap_x
         start_x = -total_w * 0.5 + single_w * 0.5
-        layer_cols = [plate_hex, "#2563eb", "#7c3aed"]
+        layer_cols = [plate_hex, "#2563eb", "#dc2626", "#d97706"]
         rim_poly = plate_poly.difference(plate_poly.buffer(-3.2)).buffer(0) if anti_bleed_rim else None
 
         for li, (lname, raw_cut) in enumerate(cut_layers):
@@ -2299,12 +3337,20 @@ class StencilEngine:
 
             x_shift = start_x + li * (single_w + gap_x)
             st_shifted = _shp_translate(br_res["stencil_2d"], xoff=x_shift)
-            v_main, t_main = _extrude_poly_2d(st_shifted, 0.0, thickness)
-            parts_m = [(v_main, t_main)]
-            if rim_poly is not None and not rim_poly.is_empty:
+            if plate_shape == "curved_wrap" and product_mode == "stencil":
+                cyl_diam = float(np.clip(params.get("curve_diam_mm", 82.0), 55.0, 160.0))
+                v_main, t_main = _extrude_curved_stencil(br_res["stencil_2d"], thickness, cyl_diam_mm=cyl_diam)
+                if len(v_main) > 0 and abs(x_shift) > 0.1:
+                    v_main = v_main.copy()
+                    v_main[:, 0] += x_shift
+                parts_m = [(v_main, t_main)]
+            else:
+                v_main, t_main = _extrude_poly_2d(st_shifted, 0.0, thickness)
+                parts_m = [(v_main, t_main)]
+            if rim_poly is not None and not rim_poly.is_empty and plate_shape != "curved_wrap":
                 vr, tr = _extrude_poly_2d(_shp_translate(rim_poly, xoff=x_shift), thickness, thickness + 1.2)
                 parts_m.append((vr, tr))
-            if len(cut_layers) > 1:
+            if len(cut_layers) > 1 and plate_shape != "curved_wrap":
                 lbl_p = _single_line_text_poly(f"L{li + 1}", 14.0, 5.0, "bold", cx=x_shift, cy=py1 - 5.2)
                 if lbl_p is not None and not lbl_p.is_empty:
                     lbl_p = lbl_p.intersection(st_shifted).buffer(0)
@@ -2480,7 +3526,7 @@ html,body{background:var(--bg) !important;color:var(--fg) !important;width:100%;
 #app button.btn-pri{background:var(--acc) !important;color:var(--acc-fg) !important;border-color:var(--acc) !important;font-weight:700 !important;}
 #app button.btn-pri:hover{background:var(--acc2) !important;color:#fff !important;border-color:var(--acc2) !important;}
 #app button.btn-sm{padding:4px 8px !important;font-size:11px !important;}
-#app .prod-bar{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);flex-shrink:0;}
+#app .prod-bar{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);flex-shrink:0;}
 #app .prod-tab{padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--fg);text-align:center;cursor:pointer;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;gap:6px;transition:all .15s;}
 #app .prod-tab:hover{border-color:var(--acc);}
 #app .prod-tab.active[data-pm="stencil"]{background:rgba(20,184,166,.16);border-color:var(--acc);color:var(--acc);}
@@ -2524,6 +3570,27 @@ html,body{background:var(--bg) !important;color:var(--fg) !important;width:100%;
 #app button.ic-btn.active{border-color:var(--acc) !important;background:rgba(20,184,166,.16) !important;color:var(--acc) !important;font-weight:700 !important;}
 #app .kofi{font-size:11px;color:var(--muted);text-decoration:none;white-space:nowrap;}
 #app .kofi:hover{color:var(--acc);}
+#app .ai-box{margin-top:7px;padding:7px;border:1px solid var(--bd);border-radius:8px;background:var(--bg2);}
+#app .ai-hdr{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;font-size:11px;font-weight:700;color:var(--acc);}
+#app .ai-prov{font-size:10px;font-weight:600;padding:1px 6px;border-radius:10px;background:var(--bg3);color:var(--muted);}
+#app .ai-styles{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin:5px 0;}
+#app .ai-st{font-size:10px !important;padding:4px 3px !important;text-align:center;border:1px solid var(--line) !important;border-radius:5px;cursor:pointer;background:var(--input-bg) !important;color:var(--fg) !important;}
+#app .ai-st.active{background:var(--acc) !important;color:var(--acc-fg) !important;border-color:var(--acc) !important;font-weight:700 !important;}
+#app .ai-chips{display:flex;flex-wrap:wrap;gap:3px;margin:5px 0;}
+#app .ai-chip{font-size:10px !important;padding:2px 6px !important;border-radius:10px;border:1px solid var(--bd);background:var(--bg1);color:var(--muted);cursor:pointer;}
+#app .ai-chip:hover{color:var(--fg);border-color:var(--acc);}
+#app .ai-actions{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;}
+#app .ai-actions button{flex:1 1 auto;font-size:10.5px !important;padding:4px 6px !important;}
+#app .ai-status{font-size:10.5px;color:var(--muted);margin-top:4px;min-height:14px;}
+#app .lib-strip{display:flex;gap:5px;overflow-x:auto;padding:4px 0 2px;margin-top:5px;}
+#app .lib-card{position:relative;flex:0 0 54px;height:54px;border-radius:6px;border:1px solid var(--bd);overflow:hidden;cursor:pointer;background:#fff;}
+#app .lib-card:hover{border-color:var(--acc);}
+#app .lib-card img{width:100%;height:100%;object-fit:cover;display:block;}
+#app .lib-del{position:absolute;top:1px;right:1px;width:15px;height:15px;line-height:13px;text-align:center;border-radius:50%;background:rgba(15,23,42,.82);color:#fff;font-size:10px;border:none;cursor:pointer;padding:0 !important;}
+#app .layer-pills{display:inline-flex;gap:3px;align-items:center;margin-left:4px;}
+#app .lay-pill{font-size:10.5px !important;padding:2px 7px !important;border-radius:10px;border:1px solid var(--bd);background:var(--bg2);color:var(--fg);cursor:pointer;}
+#app .lay-pill.active{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:700;}
+#app .island-warn{color:#f59e0b;font-weight:700;}
 </style>
 </head>
 <body>
@@ -2548,6 +3615,7 @@ html,body{background:var(--bg) !important;color:var(--fg) !important;width:100%;
   <div class="prod-tab active" data-pm="stencil" id="pmStencil">🎨 <span data-i18n="pm_stencil">Classic Stencil</span></div>
   <div class="prod-tab" data-pm="stamp" id="pmStamp">👕 <span data-i18n="pm_stamp">3D Fabric Stamp</span></div>
   <div class="prod-tab" data-pm="planner" id="pmPlanner">📓 <span data-i18n="pm_planner">Planner &amp; Pen Cards</span></div>
+  <div class="prod-tab" data-pm="cutter" id="pmCutter">★ <span data-i18n="pm_cutter">Cookie Cutter + Stamp</span></div>
 </div>
 
 <div class="main">
@@ -2627,15 +3695,50 @@ html,body{background:var(--bg) !important;color:var(--fg) !important;width:100%;
               <option value="1" data-i18n="opt_lay1">1 Layer</option>
               <option value="2" selected data-i18n="opt_lay2">2 Layers</option>
               <option value="3" data-i18n="opt_lay3">3 Layers</option>
+              <option value="4" data-i18n="opt_lay4">4 Layers (Banksy)</option>
             </select>
           </div>
         </div>
+
       </div>
 
       <!-- Planner Templates Panel -->
       <div id="panePlanner" class="hidden">
         <label class="lbl" data-i18n="lbl_ptpl">Bullet Journal Card Template</label>
         <select id="selPlannerTpl"></select>
+      </div>
+
+      <!-- Multi-AI Art Studio (Available on Icon, Image, Photo & Planner) -->
+      <div class="ai-box hidden" id="aiStudioBox">
+        <div class="ai-hdr">
+          <span>✦ <span data-i18n="ai_title">AI Art Studio</span></span>
+          <span class="ai-prov" id="aiProvBadge" data-i18n-title="ai_cfg_hint" title="Configure AI provider in Plugins → Configuration">Cloudflare Free</span>
+        </div>
+        <textarea id="inpAiPrompt" rows="2" data-i18n-ph="ai_ph" placeholder="Describe a stencil, icon, planner doodle, Banksy art, stamp, or cookie cutter..."></textarea>
+        <div class="ai-styles" id="aiStyleBtns">
+          <button type="button" class="ai-st active" data-aist="stencil" data-i18n="ais_stencil">Stencil</button>
+          <button type="button" class="ai-st" data-aist="banksy" data-i18n="ais_banksy">Banksy</button>
+          <button type="button" class="ai-st" data-aist="icon" data-i18n="ais_icon">Icon</button>
+          <button type="button" class="ai-st" data-aist="planner" data-i18n="ais_planner">Planner</button>
+          <button type="button" class="ai-st" data-aist="stamp" data-i18n="ais_stamp">Stamp</button>
+          <button type="button" class="ai-st" data-aist="cutter" data-i18n="ais_cutter">Cutter</button>
+        </div>
+        <div class="ai-chips" id="aiQuickChips"></div>
+        <div class="ai-actions">
+          <button type="button" id="btnAiGen" class="btn-pri">✦ <span data-i18n="btn_ai_gen">Generate AI</span></button>
+          <button type="button" id="btnAiImg2Img" disabled data-i18n="btn_ai_restyle">Photo → LineArt</button>
+        </div>
+        <div class="ai-actions">
+          <button type="button" id="btnAiToggle" class="hidden" data-i18n="btn_ai_orig">Orig / AI</button>
+          <button type="button" id="btnAiDl" class="hidden" data-i18n="btn_ai_dl">PNG</button>
+          <button type="button" id="btnAiCopy" data-i18n="btn_ai_copy">Copy</button>
+          <button type="button" id="btnLibSave" class="hidden" data-i18n="btn_lib_save">+ Library</button>
+        </div>
+        <div class="ai-status" id="aiStatus"></div>
+        <div id="libWrap" class="hidden">
+          <div class="lbl" style="margin-top:4px;" data-i18n="lbl_mylib">My Art Library</div>
+          <div class="lib-strip" id="libStrip"></div>
+        </div>
       </div>
     </div>
 
@@ -2676,6 +3779,8 @@ html,body{background:var(--bg) !important;color:var(--fg) !important;width:100%;
             <option value="arch_card" data-i18n="sh_arch">Stationery Arch Card</option>
             <option value="toast_card" data-i18n="sh_toast">Kawaii Toast Card</option>
             <option value="bookmark_card" data-i18n="sh_bmark">Bookmark / Ruler Card</option>
+            <option value="curved_wrap" data-i18n="sh_curved">Curved Mug / Bottle Wrap</option>
+            <option value="tile_repeat" data-i18n="sh_tile">Seamless Wall / Tile Repeat</option>
           </select>
         </div>
         <div id="thWrap">
@@ -2687,6 +3792,10 @@ html,body{background:var(--bg) !important;color:var(--fg) !important;width:100%;
         <div><label class="lbl" data-i18n="lbl_w">Width (mm)</label><input type="number" id="inpW" min="45" max="340" step="5" value="150"/></div>
         <div><label class="lbl" data-i18n="lbl_h">Height (mm)</label><input type="number" id="inpH" min="45" max="340" step="5" value="100"/></div>
         <div><label class="lbl" data-i18n="lbl_margin">Margin</label><input type="number" id="inpMargin" min="5" max="35" step="1" value="12"/></div>
+      </div>
+      <div id="curveDiamWrap" class="hidden" style="margin-top:4px;">
+        <label class="lbl"><span data-i18n="lbl_cdiam">Cylinder Diameter (Mug/Bottle)</span>: Ø <span id="vCurveDiam">82</span> mm</label>
+        <input type="range" id="rngCurveDiam" min="55" max="160" step="1" value="82"/>
       </div>
       <div id="stencilExtras">
         <div class="row">
@@ -2756,6 +3865,22 @@ html,body{background:var(--bg) !important;color:var(--fg) !important;width:100%;
           <label class="chk"><input type="checkbox" id="chkStJig"/> <span data-i18n="chk_jig">Keyed Alignment Ring</span></label>
         </div>
       </div>
+
+      <!-- Cookie Cutter + Matching Embosser Stamp Controls -->
+      <div id="cutterExtras" class="hidden">
+        <div class="row">
+          <div><label class="lbl"><span data-i18n="lbl_ch">Blade Height</span>: <span id="vCutH">14.0</span>mm</label><input type="range" id="rngCutH" min="10" max="22" step="0.5" value="14"/></div>
+          <div><label class="lbl"><span data-i18n="lbl_cm">Halo Margin</span>: <span id="vCutM">4.5</span>mm</label><input type="range" id="rngCutM" min="2.0" max="10.0" step="0.5" value="4.5"/></div>
+        </div>
+        <div class="row" style="margin-top:4px;">
+          <div><label class="lbl"><span data-i18n="lbl_cc">Stamp Fit Gap</span>: <span id="vCutClr">1.2</span>mm</label><input type="range" id="rngCutClr" min="0.5" max="2.5" step="0.1" value="1.2"/></div>
+          <div><label class="lbl"><span data-i18n="lbl_ed">Emboss Depth</span>: <span id="vEmbD">2.4</span>mm</label><input type="range" id="rngEmbD" min="1.2" max="4.0" step="0.2" value="2.4"/></div>
+        </div>
+        <div class="row" style="margin-top:4px;">
+          <label class="chk"><input type="checkbox" id="chkCutMirror" checked/> <span data-i18n="chk_cmirror">Auto X-Mirror (Dough)</span></label>
+          <label class="chk"><input type="checkbox" id="chkCutHandle" checked/> <span data-i18n="chk_chandle">Stamp Grip Knob</span></label>
+        </div>
+      </div>
     </div>
 
     <!-- Custom Export Folder (Gridfinity-Style) -->
@@ -2777,13 +3902,16 @@ html,body{background:var(--bg) !important;color:var(--fg) !important;width:100%;
           <option value="notebook" data-i18n="sf_notebook">Dotted Planner Paper</option>
           <option value="coffee" data-i18n="sf_coffee">Latte / Coffee Foam</option>
           <option value="wood" data-i18n="sf_wood">Wood / MDF Decoupage</option>
+          <option value="cookie" data-i18n="sf_cookie">Baked Sugar Cookie</option>
         </select>
+        <div id="layerBar" class="layer-pills hidden"></div>
       </div>
       <div class="row" style="flex:0 0 auto;gap:5px;">
         <button id="btnCamIso" class="btn-sm" data-i18n="c_iso">Iso</button>
         <button id="btnCamTop" class="btn-sm" data-i18n="c_front">Front</button>
         <button id="btnCamBack" class="btn-sm" data-i18n="c_back">Back</button>
         <button id="btnSpin" class="btn-sm" data-i18n="c_spin">Spin</button>
+        <button id="btnUndoBr" class="btn-sm hidden" data-i18n="btn_undobr">↶ Undo Bridge</button>
         <button id="btnClrBr" class="btn-sm hidden" data-i18n="btn_clrbr">Clear Manual Bridges</button>
       </div>
     </div>
@@ -3072,12 +4200,161 @@ const I18N = {
   }
 };
 
+const I18N_V3 = {
+  en: {
+    pm_cutter:"Cookie Cutter + Stamp", opt_lay4:"4 Layers (Banksy)",
+    sh_curved:"Curved Mug / Bottle Wrap", sh_tile:"Seamless Wall / Tile Repeat", sf_cookie:"Baked Sugar Cookie",
+    lbl_cdiam:"Cylinder Diameter (Mug/Bottle)", lbl_ch:"Blade Height", lbl_cm:"Halo Margin", lbl_cc:"Stamp Fit Gap", lbl_ed:"Emboss Depth",
+    chk_cmirror:"Auto X-Mirror (Dough)", chk_chandle:"Stamp Grip Knob",
+    ai_title:"AI Art Studio", ai_cfg_hint:"Configure AI provider in Plugins -> Configuration",
+    ai_ph:"Describe a stencil, Banksy art, stamp, or cookie cutter...",
+    ais_stencil:"Stencil", ais_banksy:"Banksy", ais_stamp:"Stamp", ais_cutter:"Cutter", ais_icon:"Icon", ais_planner:"Planner",
+    btn_ai_gen:"Generate AI", btn_ai_restyle:"Photo -> LineArt", btn_ai_orig:"Original", btn_ai_ai:"AI Art",
+    btn_ai_dl:"PNG", btn_ai_copy:"Copy", btn_lib_save:"+ Library", lbl_mylib:"My Art Library",
+    btn_undobr:"↶ Undo Bridge", lay_all:"All",
+    pr_banksy_4l:"Banksy 4-Layer Street Art", pr_curved_mug:"Curved Mug Wrap (Ø82mm)", pr_tile_wall:"Seamless Tile Pattern",
+    pr_cut_cat:"Cute Cat Cutter + Stamp", pr_cut_coffee:"Coffee Cup Cookie Set", pr_cut_text:"Custom Name Cookie", pr_cut_floral:"Botanical Cookie Set",
+    tip_cutter:"Cookie Cutter Pro Tip: Print Blade UP (0 supports) in food-safe PETG/PLA, 3 walls, 0.20mm layers. Hand-wash warm.",
+    tip_curved:"Curved Wrap Tip: Stands vertically on build plate with 0 supports! Use 3-4 walls & a 4mm outer brim.",
+    st_islands:"Islands", toast_ai_busy:"Generating AI art...", toast_ai_ok:"AI art ready: ", toast_ai_err:"AI error: ",
+    toast_copied:"Prompt copied!", toast_lib_saved:"Saved to My Art Library!", toast_lib_loaded:"Loaded from Library: ",
+    toast_need_prompt:"Type a prompt or click a quick chip first."
+  },
+  pt: {
+    pm_cutter:"Cortador + Carimbo Biscoito", opt_lay4:"4 Camadas (Banksy)",
+    sh_curved:"Curvado Caneca / Garrafa", sh_tile:"Azulejo / Parede Contínua", sf_cookie:"Biscoito Assado",
+    lbl_cdiam:"Diâmetro do Cilindro (Caneca)", lbl_ch:"Altura Lâmina", lbl_cm:"Margem Contorno", lbl_cc:"Folga Carimbo", lbl_ed:"Profund. Relevo",
+    chk_cmirror:"Espelhar X (Massa)", chk_chandle:"Pegador do Carimbo",
+    ai_title:"Estúdio de Arte IA", ai_cfg_hint:"Configure o provedor de IA em Plugins -> Configuração",
+    ai_ph:"Descreva um stencil, arte Banksy, carimbo ou cortador...",
+    ais_stencil:"Stencil", ais_banksy:"Banksy", ais_stamp:"Carimbo", ais_cutter:"Cortador", ais_icon:"Ícone", ais_planner:"Planner",
+    btn_ai_gen:"Gerar IA", btn_ai_restyle:"Foto -> Traço", btn_ai_orig:"Original", btn_ai_ai:"Arte IA",
+    btn_ai_dl:"PNG", btn_ai_copy:"Copiar", btn_lib_save:"+ Biblioteca", lbl_mylib:"Minha Biblioteca de Arte",
+    btn_undobr:"↶ Desfazer Ponte", lay_all:"Todas",
+    pr_banksy_4l:"Banksy 4 Camadas", pr_curved_mug:"Stencil Caneca (Ø82mm)", pr_tile_wall:"Padrão Parede Contínua",
+    pr_cut_cat:"Kit Biscoito Gatinho", pr_cut_coffee:"Kit Biscoito Café", pr_cut_text:"Biscoito Nome Personalizado", pr_cut_floral:"Kit Biscoito Botânico",
+    tip_cutter:"Dica Cortador: Imprima lâmina PARA CIMA (0 suportes), 3 paredes, 0.20mm em PETG/PLA. Lave com água morna.",
+    tip_curved:"Dica Curvado: Imprime em pé na mesa com 0 suportes! Use 3-4 paredes e brim externo de 4mm.",
+    st_islands:"Ilhas", toast_ai_busy:"Gerando arte com IA...", toast_ai_ok:"Arte IA pronta: ", toast_ai_err:"Erro na IA: ",
+    toast_copied:"Prompt copiado!", toast_lib_saved:"Salvo na Minha Biblioteca!", toast_lib_loaded:"Carregado da Biblioteca: ",
+    toast_need_prompt:"Digite um prompt ou clique em uma sugestão primeiro."
+  },
+  es: {
+    pm_cutter:"Cortador + Sello Galleta", opt_lay4:"4 Capas (Banksy)",
+    sh_curved:"Curvo Taza / Botella", sh_tile:"Azulejo / Pared Continua", sf_cookie:"Galleta Horneada",
+    lbl_cdiam:"Diámetro Cilindro (Taza)", lbl_ch:"Altura Cuchilla", lbl_cm:"Margen Halo", lbl_cc:"Holgura Sello", lbl_ed:"Profund. Relieve",
+    chk_cmirror:"Espejo X (Masa)", chk_chandle:"Agarre del Sello",
+    ai_title:"Estudio de Arte IA", ai_cfg_hint:"Configura el proveedor IA en Plugins -> Configuración",
+    ai_ph:"Describe un stencil, arte Banksy, sello o cortador...",
+    ais_stencil:"Stencil", ais_banksy:"Banksy", ais_stamp:"Sello", ais_cutter:"Cortador", ais_icon:"Icono", ais_planner:"Planner",
+    btn_ai_gen:"Generar IA", btn_ai_restyle:"Foto -> Línea", btn_ai_orig:"Original", btn_ai_ai:"Arte IA",
+    btn_ai_dl:"PNG", btn_ai_copy:"Copiar", btn_lib_save:"+ Biblioteca", lbl_mylib:"Mi Biblioteca de Arte",
+    btn_undobr:"↶ Deshacer Puente", lay_all:"Todas",
+    pr_banksy_4l:"Banksy 4 Capas", pr_curved_mug:"Curvo Taza (Ø82mm)", pr_tile_wall:"Patrón Pared Continua",
+    pr_cut_cat:"Set Galleta Gato", pr_cut_coffee:"Set Galleta Café", pr_cut_text:"Galleta con Nombre", pr_cut_floral:"Set Galleta Botánico",
+    tip_cutter:"Consejo Cortador: Imprime cuchilla ARRIBA (0 soportes), 3 paredes, 0.20mm en PETG/PLA.",
+    tip_curved:"Consejo Curvo: Se imprime de pie sin soportes. Usa 3-4 paredes y brim de 4mm.",
+    st_islands:"Islas", toast_ai_busy:"Generando arte IA...", toast_ai_ok:"Arte IA listo: ", toast_ai_err:"Error IA: ",
+    toast_copied:"¡Prompt copiado!", toast_lib_saved:"¡Guardado en Mi Biblioteca!", toast_lib_loaded:"Cargado de Biblioteca: ",
+    toast_need_prompt:"Escribe un prompt o elige una sugerencia primero."
+  },
+  de: {
+    pm_cutter:"Ausstecher + Keksstempel", opt_lay4:"4 Ebenen (Banksy)",
+    sh_curved:"Gebogen Tasse / Flasche", sh_tile:"Nahtloses Wand-Muster", sf_cookie:"Gebackener Keks",
+    lbl_cdiam:"Zylinderdurchmesser", lbl_ch:"Klingenhöhe", lbl_cm:"Randabstand", lbl_cc:"Stempelspiel", lbl_ed:"Prägetiefe",
+    chk_cmirror:"Auto X-Spiegeln (Teig)", chk_chandle:"Stempel-Griffknopf",
+    ai_title:"KI-Kunststudio", ai_cfg_hint:"KI-Anbieter unter Plugins -> Konfiguration einstellen",
+    ai_ph:"Beschreibe Schablone, Banksy-Kunst, Stempel oder Ausstecher...",
+    ais_stencil:"Schablone", ais_banksy:"Banksy", ais_stamp:"Stempel", ais_cutter:"Ausstecher", ais_icon:"Symbol", ais_planner:"Planer",
+    btn_ai_gen:"KI Generieren", btn_ai_restyle:"Foto -> Linie", btn_ai_orig:"Original", btn_ai_ai:"KI-Bild",
+    btn_ai_dl:"PNG", btn_ai_copy:"Kopieren", btn_lib_save:"+ Bibliothek", lbl_mylib:"Meine Kunstbibliothek",
+    btn_undobr:"↶ Brücke rückg.", lay_all:"Alle",
+    pr_banksy_4l:"Banksy 4-Ebenen", pr_curved_mug:"Tassen-Schablone (Ø82mm)", pr_tile_wall:"Nahtloses Fliesenmuster",
+    pr_cut_cat:"Katzen-Ausstecher Set", pr_cut_coffee:"Kaffee-Keks Set", pr_cut_text:"Namens-Keks", pr_cut_floral:"Botanik-Keks Set",
+    tip_cutter:"Ausstecher-Tipp: Klinge OBEN (0 Stützen) in PETG/PLA, 3 Wände, 0,20mm drucken.",
+    tip_curved:"Gebogen-Tipp: Steht ohne Stützen! 3-4 Wände und 4mm Brim verwenden.",
+    st_islands:"Inseln", toast_ai_busy:"KI-Kunst wird erstellt...", toast_ai_ok:"KI-Kunst fertig: ", toast_ai_err:"KI-Fehler: ",
+    toast_copied:"Prompt kopiert!", toast_lib_saved:"In Bibliothek gespeichert!", toast_lib_loaded:"Aus Bibliothek geladen: ",
+    toast_need_prompt:"Bitte Prompt eingeben oder Vorschlag wählen."
+  },
+  fr: {
+    pm_cutter:"Emporte-Pièce + Tampon", opt_lay4:"4 Couches (Banksy)",
+    sh_curved:"Courbé Mug / Bouteille", sh_tile:"Motif Mural Continu", sf_cookie:"Biscuit Cuit",
+    lbl_cdiam:"Diamètre Cylindre (Mug)", lbl_ch:"Hauteur Lame", lbl_cm:"Marge Halo", lbl_cc:"Jeu Tampon", lbl_ed:"Profond. Relief",
+    chk_cmirror:"Miroir X (Pâte)", chk_chandle:"Poignée Tampon",
+    ai_title:"Studio d'Art IA", ai_cfg_hint:"Configurer le fournisseur IA dans Plugins -> Configuration",
+    ai_ph:"Décrivez un pochoir, art Banksy, tampon ou emporte-pièce...",
+    ais_stencil:"Pochoir", ais_banksy:"Banksy", ais_stamp:"Tampon", ais_cutter:"Emporte-pièce", ais_icon:"Icône", ais_planner:"Agenda",
+    btn_ai_gen:"Générer IA", btn_ai_restyle:"Photo -> Trait", btn_ai_orig:"Original", btn_ai_ai:"Art IA",
+    btn_ai_dl:"PNG", btn_ai_copy:"Copier", btn_lib_save:"+ Biblio", lbl_mylib:"Ma Bibliothèque d'Art",
+    btn_undobr:"↶ Annuler Pont", lay_all:"Toutes",
+    pr_banksy_4l:"Banksy 4 Couches", pr_curved_mug:"Pochoir Mug (Ø82mm)", pr_tile_wall:"Motif Carrelage Continu",
+    pr_cut_cat:"Kit Biscuit Chat", pr_cut_coffee:"Kit Biscuit Café", pr_cut_text:"Biscuit Prénom", pr_cut_floral:"Kit Biscuit Botanique",
+    tip_cutter:"Astuce Emporte-pièce : Lame VERS LE HAUT (0 support) en PETG/PLA, 3 parois, 0,20mm.",
+    tip_curved:"Astuce Courbé : S'imprime debout sans support ! Utilisez 3-4 parois et une bordure de 4mm.",
+    st_islands:"Îlots", toast_ai_busy:"Génération IA en cours...", toast_ai_ok:"Art IA prêt : ", toast_ai_err:"Erreur IA : ",
+    toast_copied:"Prompt copié !", toast_lib_saved:"Enregistré dans Ma Bibliothèque !", toast_lib_loaded:"Chargé : ",
+    toast_need_prompt:"Saisissez un prompt ou choisissez une puce."
+  },
+  zh: {
+    pm_cutter:"饼干模具 + 压花印章", opt_lay4:"4 层 (Banksy 街头风)",
+    sh_curved:"曲面杯身 / 瓶身模板", sh_tile:"无缝墙面拼接模板", sf_cookie:"烘焙饼干",
+    lbl_cdiam:"圆柱直径 (杯子/瓶子)", lbl_ch:"刀刃高度", lbl_cm:"外轮廓边距", lbl_cc:"印章间隙", lbl_ed:"压花深度",
+    chk_cmirror:"自动 X 镜像 (面团)", chk_chandle:"印章握柄",
+    ai_title:"AI 艺术工作室", ai_cfg_hint:"请在 插件 -> 配置 中设置 AI 服务商",
+    ai_ph:"描述镂空模板、Banksy 涂鸦、印章或饼干模具...",
+    ais_stencil:"镂空", ais_banksy:"多层涂鸦", ais_stamp:"印章", ais_cutter:"饼干模", ais_icon:"图标", ais_planner:"手账",
+    btn_ai_gen:"AI 生成", btn_ai_restyle:"照片转线稿", btn_ai_orig:"原图", btn_ai_ai:"AI 图",
+    btn_ai_dl:"PNG", btn_ai_copy:"复制", btn_lib_save:"+ 收藏", lbl_mylib:"我的艺术图库",
+    btn_undobr:"↶ 撤销连接桥", lay_all:"全部",
+    pr_banksy_4l:"Banksy 4 层涂鸦", pr_curved_mug:"曲面马克杯 (Ø82mm)", pr_tile_wall:"无缝瓷砖拼接",
+    pr_cut_cat:"猫咪饼干模具套装", pr_cut_coffee:"咖啡杯饼干套装", pr_cut_text:"定制名字饼干", pr_cut_floral:"植物饼干套装",
+    tip_cutter:"饼干模建议：刀刃朝上免支撑打印，3 层墙，0.20mm 层高，食品级 PETG/PLA。",
+    tip_curved:"曲面模板建议：直立打印免支撑！3-4 层墙 + 4mm 外裙边。",
+    st_islands:"孤岛", toast_ai_busy:"正在生成 AI 图像...", toast_ai_ok:"AI 图像已就绪：", toast_ai_err:"AI 错误：",
+    toast_copied:"提示词已复制！", toast_lib_saved:"已保存到我的图库！", toast_lib_loaded:"已加载：",
+    toast_need_prompt:"请先输入提示词或点击快捷标签。"
+  },
+  ja: {
+    pm_cutter:"クッキー型 + スタンプ", opt_lay4:"4層 (バンクシー風)",
+    sh_curved:"曲面マグ / ボトル用", sh_tile:"シームレス壁紙リピート", sf_cookie:"焼きクッキー",
+    lbl_cdiam:"円柱直径 (マグ/ボトル)", lbl_ch:"刃の高さ", lbl_cm:"外枠マージン", lbl_cc:"スタンプ隙間", lbl_ed:"エンボス深さ",
+    chk_cmirror:"自動X反転 (生地用)", chk_chandle:"持ち手ノブ",
+    ai_title:"AI アートスタジオ", ai_cfg_hint:"プラグイン → 設定 でAIプロバイダーを設定",
+    ai_ph:"ステンシル、バンクシー風、スタンプ、クッキー型を入力...",
+    ais_stencil:"ステンシル", ais_banksy:"多層アート", ais_stamp:"スタンプ", ais_cutter:"クッキー型", ais_icon:"アイコン", ais_planner:"手帳",
+    btn_ai_gen:"AI 生成", btn_ai_restyle:"写真→線画", btn_ai_orig:"元画像", btn_ai_ai:"AI 画像",
+    btn_ai_dl:"PNG", btn_ai_copy:"コピー", btn_lib_save:"+ 保存", lbl_mylib:"マイアートライブラリ",
+    btn_undobr:"↶ ブリッジ戻す", lay_all:"すべて",
+    pr_banksy_4l:"バンクシー4層アート", pr_curved_mug:"曲面マグ用 (Ø82mm)", pr_tile_wall:"シームレスタイル模様",
+    pr_cut_cat:"ネコ クッキー型セット", pr_cut_coffee:"コーヒー クッキー型", pr_cut_text:"名入れクッキー型", pr_cut_floral:"ボタニカル クッキー型",
+    tip_cutter:"クッキー型推奨：刃を上にしてサポート不要で印刷（壁3周・0.20mm・PETG/PLA）。",
+    tip_curved:"曲面推奨：直立配置でサポート不要！壁3〜4周・ブリム4mm推奨。",
+    st_islands:"浮島", toast_ai_busy:"AIアート生成中...", toast_ai_ok:"AIアート完成: ", toast_ai_err:"AIエラー: ",
+    toast_copied:"プロンプトをコピーしました！", toast_lib_saved:"ライブラリに保存しました！", toast_lib_loaded:"読み込み完了: ",
+    toast_need_prompt:"プロンプトを入力するかチップを選んでください。"
+  }
+};
+Object.keys(I18N_V3).forEach(lg => { if (I18N[lg]) Object.assign(I18N[lg], I18N_V3[lg]); });
+
+const AI_CHIPS = {
+  stencil: ["Cyberpunk wolf silhouette", "Minimalist mountain badge", "Vintage compass rose"],
+  banksy: ["Street art astronaut with balloon", "Pop art roaring lion portrait", "Jazz saxophonist silhouette"],
+  icon: ["Minimalist cat silhouette icon", "Coffee cup geometric emblem", "Cute paw print badge"],
+  planner: ["Kawaii cat and stars planner doodles", "Botanical wreath monthly header", "Cute bakery bullet journal icons"],
+  stamp: ["Botanical wreath handmade seal", "Artisan coffee roaster emblem", "Japanese wave circle stamp"],
+  cutter: ["Cute smiling cat face", "Gingerbread star character", "Kawaii dinosaur outline"]
+};
+
 const PRESETS = {
   stencil: [
     { id:"spray_pro", i18n:"pr_spray_pro", p:{ mode:"text", plate_shape:"rect", plate_w:160, plate_h:100, thickness:0.9, lift_tab:"corner", surface:"concrete" } },
     { id:"coffee_latte", i18n:"pr_coffee_latte", p:{ mode:"icon", icon_id:"coffee_bean", plate_shape:"coffee", plate_w:105, plate_h:105, thickness:1.2, lift_tab:"none", surface:"coffee" } },
     { id:"decoupage_l", i18n:"pr_decoupage_l", p:{ mode:"icon", icon_id:"damask", plate_shape:"corner_l", plate_w:140, plate_h:140, thickness:1.8, lift_tab:"side", surface:"wood" } },
-    { id:"decoupage_b", i18n:"pr_decoupage_b", p:{ mode:"icon", icon_id:"botanical_leaf", plate_shape:"border_strip", plate_w:190, plate_h:65, thickness:1.8, lift_tab:"none", surface:"wood" } }
+    { id:"decoupage_b", i18n:"pr_decoupage_b", p:{ mode:"icon", icon_id:"botanical_leaf", plate_shape:"border_strip", plate_w:190, plate_h:65, thickness:1.8, lift_tab:"none", surface:"wood" } },
+    { id:"banksy_4l", i18n:"pr_banksy_4l", p:{ mode:"photo", photo_layers:4, plate_shape:"rect", plate_w:150, plate_h:150, thickness:1.0, lift_tab:"corner", surface:"concrete" } },
+    { id:"curved_mug", i18n:"pr_curved_mug", p:{ mode:"icon", icon_id:"coffee_bean", plate_shape:"curved_wrap", curve_diam_mm:82, plate_w:95, plate_h:75, thickness:1.2, lift_tab:"none", surface:"concrete" } },
+    { id:"tile_wall", i18n:"pr_tile_wall", p:{ mode:"icon", icon_id:"damask", plate_shape:"tile_repeat", plate_w:130, plate_h:130, thickness:1.2, lift_tab:"none", surface:"wood" } }
   ],
   stamp: [
     { id:"tshirt_chest", i18n:"pr_tshirt_chest", p:{ mode:"icon", icon_id:"wolf", plate_shape:"rect", plate_w:190, plate_h:220, stamp_base_style:"plate", stamp_handle:"bar", stamp_reg_jig:false, surface:"tshirt_white" } },
@@ -3090,6 +4367,12 @@ const PRESETS = {
     { id:"bujo_master", i18n:"pr_bujo_master", p:{ mode:"planner", planner_template:"bujo_master", plate_shape:"arch_card", plate_w:95, plate_h:140, thickness:0.7, discbound_punch:true, surface:"notebook" } },
     { id:"geo_shapes", i18n:"pr_geo_shapes", p:{ mode:"planner", planner_template:"geo_shapes", plate_shape:"arch_card", plate_w:95, plate_h:140, thickness:0.7, discbound_punch:false, surface:"notebook" } },
     { id:"weekly_tracker", i18n:"pr_weekly_tracker", p:{ mode:"planner", planner_template:"weekly_tracker", plate_shape:"rect", plate_w:110, plate_h:150, thickness:0.7, discbound_punch:true, surface:"notebook" } }
+  ],
+  cutter: [
+    { id:"cut_cat", i18n:"pr_cut_cat", p:{ mode:"icon", icon_id:"cat", plate_w:85, plate_h:85, cutter_height_mm:14, cutter_margin_mm:4.5, cutter_clearance_mm:1.2, emboss_depth_mm:2.4, surface:"cookie" } },
+    { id:"cut_coffee", i18n:"pr_cut_coffee", p:{ mode:"icon", icon_id:"coffee_bean", plate_w:85, plate_h:85, cutter_height_mm:14, cutter_margin_mm:4.5, cutter_clearance_mm:1.2, emboss_depth_mm:2.4, surface:"cookie" } },
+    { id:"cut_text", i18n:"pr_cut_text", p:{ mode:"text", text:"HAPPY\\nDAY", plate_w:95, plate_h:75, cutter_height_mm:14, cutter_margin_mm:5.0, cutter_clearance_mm:1.2, emboss_depth_mm:2.4, surface:"cookie" } },
+    { id:"cut_floral", i18n:"pr_cut_floral", p:{ mode:"icon", icon_id:"botanical_leaf", plate_w:90, plate_h:90, cutter_height_mm:14, cutter_margin_mm:4.5, cutter_clearance_mm:1.2, emboss_depth_mm:2.4, surface:"cookie" } }
   ]
 };
 
@@ -3142,10 +4425,19 @@ const state = {
   view_mode: "painted",
   surface: "concrete",
   manual_bridges: [],
+  active_layer: 0,
+  curve_diam_mm: 82.0,
+  cutter_height_mm: 14.0,
+  cutter_margin_mm: 4.5,
+  cutter_clearance_mm: 1.2,
+  emboss_depth_mm: 2.4,
+  cutter_mirror: true,
+  cutter_handle: true,
   bed_mm: 256,
   printer_name: "",
   export_dir: ""
 };
+let aiState = { style: "stencil", origImg: null, aiImg: null, showingAi: false, lastPngUrl: "", lastPrompt: "", library: [], provider: "cloudflare" };
 
 let vpMap = null, pendingBridgePt = null, debTimer = null, last3d = null, lastResult = null;
 let camYaw = 0.55, camPitch = 0.72, camDist = 2.6, camSpin = false, glReady = false;
@@ -3164,7 +4456,7 @@ function resolveThemeMode(mode) {
   } catch(e) {}
   return "dark";
 }
-function applyTheme(mode, persist) {
+function _setTheme(mode, persist) {
   const resolved = resolveThemeMode(mode);
   const isLight = (resolved === "light");
   state.theme = resolved;
@@ -3182,7 +4474,7 @@ function applyTheme(mode, persist) {
 }
 window.applyTheme = function(mode) {
   if (!themeUserOverride && (mode === "light" || mode === "dark")) {
-    applyTheme(mode, false);
+    _setTheme(mode, false);
   }
 };
 window.applyAdaptiveTheme = window.applyTheme;
@@ -3206,7 +4498,7 @@ try {
   }
   if (window.matchMedia) {
     window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
-      if (!themeUserOverride) applyTheme("auto", false);
+      if (!themeUserOverride) _setTheme("auto", false);
     });
   }
 } catch(e) {}
@@ -3236,8 +4528,10 @@ function renderSlicingTip() {
   const el = document.getElementById("slicingTip");
   if (!el) return;
   let k = "tip_spray";
-  if (state.product_mode === "stamp") k = "tip_stamp";
+  if (state.product_mode === "cutter") k = "tip_cutter";
+  else if (state.product_mode === "stamp") k = "tip_stamp";
   else if (state.product_mode === "planner") k = "tip_planner";
+  else if (state.plate_shape === "curved_wrap") k = "tip_curved";
   else if (Number(state.thickness) >= 1.5) k = "tip_decoupage";
   el.textContent = "💡 " + t(k);
 }
@@ -3254,6 +4548,7 @@ function renderStats() {
     `<span><b>${m.plate_w_mm}×${m.plate_h_mm}×${m.thickness_mm}mm</b></span>` +
     `<span>${t("st_parts")}: <b>${m.layer_count}</b></span>` +
     `<span>${t("st_bridges")}: <b>${m.bridge_count}</b></span>` +
+    (m.floating_islands > 0 ? `<span class="island-warn">▲ ${t("st_islands")}: ${m.floating_islands}</span>` : "") +
     `<span>~<b>${m.grams_pla}g</b> (${m.est_min}m)</span>` +
     `<span>${t("st_tris")}: <b>${lastResult.triangles}</b> (${t("st_open")})</span>`;
 }
@@ -3275,7 +4570,7 @@ function applyI18n() {
     const val = t(k);
     if (val) el.setAttribute("title", val);
   });
-  applyTheme(state.theme, false);
+  _setTheme(state.theme, false);
   updateBedBadge();
   renderSlicingTip();
   renderStats();
@@ -3321,6 +4616,67 @@ function renderPlanners() {
   sel.value = state.planner_template;
 }
 
+function renderAiChips() {
+  const box = document.getElementById("aiQuickChips");
+  if (!box) return;
+  box.innerHTML = "";
+  (AI_CHIPS[aiState.style] || AI_CHIPS.stencil).forEach(ch => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ai-chip";
+    b.textContent = ch;
+    b.onclick = () => { document.getElementById("inpAiPrompt").value = ch; };
+    box.appendChild(b);
+  });
+}
+
+function renderLibrary() {
+  const wrap = document.getElementById("libWrap");
+  const strip = document.getElementById("libStrip");
+  if (!wrap || !strip) return;
+  const items = aiState.library || [];
+  wrap.classList.toggle("hidden", items.length === 0);
+  strip.innerHTML = "";
+  items.forEach(it => {
+    const c = document.createElement("div");
+    c.className = "lib-card";
+    c.title = it.name || "Saved Art";
+    const im = document.createElement("img");
+    im.src = it.thumb_url || "";
+    im.alt = it.name || "";
+    c.appendChild(im);
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "lib-del";
+    del.textContent = "×";
+    del.onclick = ev => { ev.stopPropagation(); sendHost({ action: "lib_delete", id: it.id }); };
+    c.appendChild(del);
+    c.onclick = () => { sendHost({ action: "lib_load", id: it.id }); };
+    strip.appendChild(c);
+  });
+}
+
+function renderLayerBar() {
+  const bar = document.getElementById("layerBar");
+  if (!bar) return;
+  const show = (state.product_mode === "stencil" && state.mode === "photo" && Number(state.photo_layers) > 1);
+  bar.classList.toggle("hidden", !show);
+  if (!show) return;
+  const n = Number(state.photo_layers) || 2;
+  if (state.active_layer > n) state.active_layer = 0;
+  bar.innerHTML = "";
+  const makeBtn = (idx, lbl) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "lay-pill" + (state.active_layer === idx ? " active" : "");
+    b.textContent = lbl;
+    b.onclick = () => { state.active_layer = idx; renderLayerBar(); scheduleGenerate(); };
+    bar.appendChild(b);
+  };
+  makeBtn(0, t("lay_all"));
+  for (let i = 1; i <= n; i++) makeBtn(i, "L" + i);
+}
+
 function syncUI() {
   document.querySelectorAll(".prod-tab").forEach(el => el.classList.toggle("active", el.dataset.pm === state.product_mode));
   document.querySelectorAll(".mtab").forEach(el => el.classList.toggle("active", el.dataset.mode === state.mode));
@@ -3329,11 +4685,26 @@ function syncUI() {
   document.getElementById("paneImage").classList.toggle("hidden", state.mode !== "logo" && state.mode !== "photo");
   document.getElementById("photoLayerWrap").classList.toggle("hidden", state.mode !== "photo" || state.product_mode !== "stencil");
   document.getElementById("panePlanner").classList.toggle("hidden", state.mode !== "planner");
+  document.getElementById("aiStudioBox").classList.toggle("hidden", state.mode === "text");
 
-  document.getElementById("stencilExtras").classList.toggle("hidden", state.product_mode === "stamp");
+  document.getElementById("stencilExtras").classList.toggle("hidden", state.product_mode === "stamp" || state.product_mode === "cutter");
   document.getElementById("stampExtras").classList.toggle("hidden", state.product_mode !== "stamp");
   document.getElementById("plannerExtras").classList.toggle("hidden", state.product_mode !== "planner");
-  document.getElementById("thWrap").classList.toggle("hidden", state.product_mode === "stamp");
+  document.getElementById("cutterExtras").classList.toggle("hidden", state.product_mode !== "cutter");
+  document.getElementById("thWrap").classList.toggle("hidden", state.product_mode === "stamp" || state.product_mode === "cutter");
+  document.getElementById("curveDiamWrap").classList.toggle("hidden", state.plate_shape !== "curved_wrap" || state.product_mode !== "stencil");
+  document.getElementById("rngCurveDiam").value = state.curve_diam_mm;
+  document.getElementById("vCurveDiam").textContent = Math.round(state.curve_diam_mm);
+  document.getElementById("rngCutH").value = state.cutter_height_mm;
+  document.getElementById("vCutH").textContent = Number(state.cutter_height_mm).toFixed(1);
+  document.getElementById("rngCutM").value = state.cutter_margin_mm;
+  document.getElementById("vCutM").textContent = Number(state.cutter_margin_mm).toFixed(1);
+  document.getElementById("rngCutClr").value = state.cutter_clearance_mm;
+  document.getElementById("vCutClr").textContent = Number(state.cutter_clearance_mm).toFixed(1);
+  document.getElementById("rngEmbD").value = state.emboss_depth_mm;
+  document.getElementById("vEmbD").textContent = Number(state.emboss_depth_mm).toFixed(1);
+  document.getElementById("chkCutMirror").checked = !!state.cutter_mirror;
+  document.getElementById("chkCutHandle").checked = !!state.cutter_handle;
 
   document.getElementById("inpText").value = state.text;
   document.getElementById("selFont").value = state.font_style;
@@ -3379,6 +4750,10 @@ function syncUI() {
   document.getElementById("btnViewPainted").classList.toggle("btn-pri", state.view_mode === "painted");
   document.getElementById("btnViewBlue").classList.toggle("btn-pri", state.view_mode === "blueprint");
   document.getElementById("btnClrBr").classList.toggle("hidden", state.manual_bridges.length === 0);
+  document.getElementById("btnUndoBr").classList.toggle("hidden", state.manual_bridges.length === 0);
+  document.getElementById("btnAiImg2Img").disabled = !(aiState.origImg && aiState.origImg.dataUrl);
+  renderLayerBar();
+  renderAiChips();
   renderPresets();
   renderIcons();
   renderSlicingTip();
@@ -3529,7 +4904,7 @@ cv3.addEventListener("wheel", e => { e.preventDefault(); camDist = Math.max(1.1,
 
 // Manual bridge click on Blueprint 2D
 document.getElementById("img2d").addEventListener("click", e => {
-  if (state.view_mode !== "blueprint" || state.product_mode === "stamp" || !vpMap) return;
+  if (state.view_mode !== "blueprint" || state.product_mode === "stamp" || state.product_mode === "cutter" || !vpMap) return;
   const r = e.target.getBoundingClientRect();
   const px = (e.clientX - r.left) * (vpMap.w / r.width);
   const py = (e.clientY - r.top) * (vpMap.h / r.height);
@@ -3539,7 +4914,8 @@ document.getElementById("img2d").addEventListener("click", e => {
     pendingBridgePt = { x: mx, y: my };
     showToast(t("toast_bridge2"));
   } else {
-    state.manual_bridges.push({ x1: pendingBridgePt.x, y1: pendingBridgePt.y, x2: mx, y2: my, layer: 0 });
+    const tgtLayer = state.active_layer > 0 ? (state.active_layer - 1) : 0;
+    state.manual_bridges.push({ x1: pendingBridgePt.x, y1: pendingBridgePt.y, x2: mx, y2: my, layer: tgtLayer });
     pendingBridgePt = null;
     syncUI();
     scheduleGenerate();
@@ -3550,9 +4926,15 @@ document.getElementById("img2d").addEventListener("click", e => {
 document.querySelectorAll(".prod-tab").forEach(el => el.onclick = () => {
   const pm = el.dataset.pm;
   state.product_mode = pm;
-  if (pm === "stamp") {
+  if (pm === "cutter") {
+    state.surface = "cookie";
+    state.plate_w = 85; state.plate_h = 85;
+    if (state.mode === "planner") state.mode = "icon";
+    aiState.style = "cutter";
+  } else if (pm === "stamp") {
     state.surface = "tshirt_white";
     if (state.mode === "planner") state.mode = "icon";
+    aiState.style = "stamp";
   } else if (pm === "planner") {
     state.mode = "planner";
     state.plate_shape = "toast_card";
@@ -3568,8 +4950,20 @@ document.querySelectorAll(".prod-tab").forEach(el => el.onclick = () => {
   scheduleGenerate();
 });
 
+function setAiStyleUI(st) {
+  if (typeof aiState === "undefined") return;
+  aiState.style = st;
+  document.querySelectorAll("#aiStyleBtns .ai-st").forEach(x => x.classList.toggle("active", x.dataset.aist === st));
+  if (typeof renderAiChips === "function") renderAiChips();
+}
 document.querySelectorAll(".mtab").forEach(el => el.onclick = () => {
   state.mode = el.dataset.mode;
+  if (state.mode === "icon") setAiStyleUI("icon");
+  else if (state.mode === "planner") setAiStyleUI("planner");
+  else if (state.mode === "photo") setAiStyleUI("banksy");
+  else if (state.mode === "logo") {
+    setAiStyleUI(state.product_mode === "stamp" ? "stamp" : state.product_mode === "cutter" ? "cutter" : "stencil");
+  }
   syncUI();
   scheduleGenerate();
 });
@@ -3590,7 +4984,13 @@ const bind = (id, key, fn) => {
     if (key === "art_y") document.getElementById("vArtY").textContent = Math.round(state[key]);
     if (key === "text_curve") document.getElementById("vTextCurve").textContent = Math.round(state[key]);
     if (key === "letter_spacing") document.getElementById("vLSpace").textContent = Math.round(state[key] * 100);
-    if (key === "thickness") renderSlicingTip();
+    if (key === "thickness" || key === "plate_shape") { renderSlicingTip(); syncUI(); }
+    if (key === "curve_diam_mm") document.getElementById("vCurveDiam").textContent = Math.round(state[key]);
+    if (key === "cutter_height_mm") document.getElementById("vCutH").textContent = Number(state[key]).toFixed(1);
+    if (key === "cutter_margin_mm") document.getElementById("vCutM").textContent = Number(state[key]).toFixed(1);
+    if (key === "cutter_clearance_mm") document.getElementById("vCutClr").textContent = Number(state[key]).toFixed(1);
+    if (key === "emboss_depth_mm") document.getElementById("vEmbD").textContent = Number(state[key]).toFixed(1);
+    if (key === "photo_layers") renderLayerBar();
     if (key === "export_dir") { try { localStorage.setItem("sevenlabs_stencil_export_dir", state.export_dir); } catch(e){} return; }
     scheduleGenerate();
   });
@@ -3631,6 +5031,13 @@ bind("rngArtX", "art_x", el => Number(el.value));
 bind("rngArtY", "art_y", el => Number(el.value));
 bind("rngTextCurve", "text_curve", el => Number(el.value));
 bind("rngLSpace", "letter_spacing", el => Number(el.value) / 100.0);
+bind("rngCurveDiam", "curve_diam_mm", el => Number(el.value));
+bind("rngCutH", "cutter_height_mm", el => Number(el.value));
+bind("rngCutM", "cutter_margin_mm", el => Number(el.value));
+bind("rngCutClr", "cutter_clearance_mm", el => Number(el.value));
+bind("rngEmbD", "emboss_depth_mm", el => Number(el.value));
+bind("chkCutMirror", "cutter_mirror", el => el.checked);
+bind("chkCutHandle", "cutter_handle", el => el.checked);
 
 document.getElementById("btnResetXf").addEventListener("click", () => {
   state.art_scale = 100; state.art_rot = 0; state.art_x = 0; state.art_y = 0;
@@ -3648,11 +5055,62 @@ document.getElementById("selLang").addEventListener("change", e => {
   renderPlanners();
 });
 document.getElementById("btnTheme").addEventListener("click", () => {
-  applyTheme(state.theme === "light" ? "dark" : "light", true);
+  _setTheme(state.theme === "light" ? "dark" : "light", true);
 });
 document.getElementById("btnViewPainted").onclick = () => { state.view_mode = "painted"; syncUI(); scheduleGenerate(); };
 document.getElementById("btnViewBlue").onclick = () => { state.view_mode = "blueprint"; syncUI(); scheduleGenerate(); };
 document.getElementById("btnClrBr").onclick = () => { state.manual_bridges = []; syncUI(); scheduleGenerate(); };
+document.getElementById("btnUndoBr").onclick = () => { state.manual_bridges.pop(); syncUI(); scheduleGenerate(); };
+
+// Multi-AI Studio Controls
+document.querySelectorAll("#aiStyleBtns .ai-st").forEach(btn => {
+  btn.onclick = () => {
+    aiState.style = btn.dataset.aist;
+    document.querySelectorAll("#aiStyleBtns .ai-st").forEach(x => x.classList.toggle("active", x === btn));
+    renderAiChips();
+  };
+});
+document.getElementById("btnAiGen").onclick = () => {
+  const pr = (document.getElementById("inpAiPrompt").value || "").trim();
+  if (!pr) { showToast(t("toast_need_prompt")); return; }
+  document.getElementById("aiStatus").textContent = t("toast_ai_busy");
+  document.getElementById("btnAiGen").disabled = true;
+  sendHost({ action: "ai_generate", prompt: pr, ai_style: aiState.style, source_png_b64: "" });
+};
+document.getElementById("btnAiImg2Img").onclick = () => {
+  if (!aiState.origImg || !aiState.origImg.dataUrl) return;
+  const pr = (document.getElementById("inpAiPrompt").value || "").trim() || ("clean high-contrast " + aiState.style + " line art");
+  document.getElementById("aiStatus").textContent = t("toast_ai_busy");
+  document.getElementById("btnAiImg2Img").disabled = true;
+  sendHost({ action: "ai_generate", prompt: pr, ai_style: aiState.style, source_png_b64: aiState.origImg.dataUrl });
+};
+document.getElementById("btnAiToggle").onclick = () => {
+  if (!aiState.origImg || !aiState.aiImg) return;
+  aiState.showingAi = !aiState.showingAi;
+  const srcObj = aiState.showingAi ? aiState.aiImg : aiState.origImg;
+  state.img_b64 = srcObj.b64; state.img_w = srcObj.w; state.img_h = srcObj.h;
+  document.getElementById("btnAiToggle").textContent = aiState.showingAi ? t("btn_ai_orig") : t("btn_ai_ai");
+  scheduleGenerate();
+};
+document.getElementById("btnAiDl").onclick = () => {
+  if (!aiState.lastPngUrl) return;
+  const a = document.createElement("a");
+  a.href = aiState.lastPngUrl;
+  a.download = "orca_stencil_ai_" + aiState.style + ".png";
+  a.click();
+};
+document.getElementById("btnAiCopy").onclick = () => {
+  const pr = (document.getElementById("inpAiPrompt").value || "").trim();
+  if (!pr) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(pr).then(() => showToast(t("toast_copied"))).catch(() => {});
+  }
+};
+document.getElementById("btnLibSave").onclick = () => {
+  if (!aiState.lastPngUrl) return;
+  const nm = (aiState.lastPrompt || "AI Art").slice(0, 32);
+  sendHost({ action: "lib_save", name: nm, png_b64: aiState.lastPngUrl, style: aiState.style });
+};
 document.getElementById("btnCamIso").onclick = () => { camYaw = 0.55; camPitch = 0.72; camSpin = false; };
 document.getElementById("btnCamTop").onclick = () => { camYaw = 0.0; camPitch = 0.0; camSpin = false; };
 document.getElementById("btnCamBack").onclick = () => { camYaw = 0.0; camPitch = Math.PI; camSpin = false; };
@@ -3696,6 +5154,16 @@ document.getElementById("fileImg").onchange = e => {
     for (let i = 0; i < cw * ch; i++) g[i] = Math.round(0.299*id[i*4] + 0.587*id[i*4+1] + 0.114*id[i*4+2]);
     let bin = ""; for (let i = 0; i < g.length; i++) bin += String.fromCharCode(g[i]);
     state.img_b64 = btoa(bin); state.img_w = cw; state.img_h = ch;
+    const sc2 = Math.min(1, 480 / Math.max(img.width, img.height));
+    const c2 = document.createElement("canvas"); c2.width = Math.max(32, Math.round(img.width * sc2)); c2.height = Math.max(32, Math.round(img.height * sc2));
+    const x2 = c2.getContext("2d"); x2.fillStyle = "#ffffff"; x2.fillRect(0, 0, c2.width, c2.height); x2.drawImage(img, 0, 0, c2.width, c2.height);
+    const dUrl = c2.toDataURL("image/png");
+    aiState.origImg = { b64: state.img_b64, w: cw, h: ch, dataUrl: dUrl };
+    aiState.showingAi = false;
+    aiState.lastPngUrl = dUrl;
+    aiState.lastPrompt = f.name.replace(/\.[^.]+$/, "");
+    document.getElementById("btnLibSave").classList.remove("hidden");
+    syncUI();
     showToast(t("toast_img") + f.name);
     scheduleGenerate();
   };
@@ -3740,6 +5208,65 @@ window.onHostMessage = function(raw) {
     if (r.preview_3d) upload3d(r.preview_3d);
     renderSlicingTip();
     renderStats();
+  } else if (d.action === "cfg_info") {
+    aiState.provider = d.ai_provider || "cloudflare";
+    const provLabels = {
+      cloudflare:"Cloudflare Free", ollama:"Local Ollama", gemini:"Google Gemini",
+      openai:"OpenAI", pollinations:"Pollinations", huggingface:"Hugging Face"
+    };
+    const pb = document.getElementById("aiProvBadge");
+    if (pb) pb.textContent = provLabels[aiState.provider] || aiState.provider;
+    if (d.export_folder && !state.export_dir) {
+      state.export_dir = d.export_folder;
+      const ed = document.getElementById("inpExportDir");
+      if (ed) ed.value = state.export_dir;
+    }
+    aiState.library = d.library || [];
+    renderLibrary();
+  } else if (d.action === "ai_generated") {
+    document.getElementById("btnAiGen").disabled = false;
+    document.getElementById("btnAiImg2Img").disabled = !(aiState.origImg && aiState.origImg.dataUrl);
+    if (d.ok) {
+      aiState.aiImg = { b64: d.img_b64, w: d.img_w, h: d.img_h, dataUrl: d.preview_url || "" };
+      aiState.showingAi = true;
+      aiState.lastPngUrl = d.preview_url || "";
+      aiState.lastPrompt = d.prompt || "";
+      state.img_b64 = d.img_b64; state.img_w = d.img_w; state.img_h = d.img_h;
+      if (d.ai_style === "banksy") { state.mode = "photo"; state.photo_layers = 4; }
+      else if (d.ai_style === "planner") { state.mode = "logo"; state.product_mode = "planner"; }
+      else if (d.ai_style === "icon" || state.mode === "icon" || state.mode === "planner") { state.mode = "logo"; }
+      else if (state.mode !== "logo" && state.mode !== "photo") { state.mode = "logo"; }
+      document.getElementById("aiStatus").textContent = t("toast_ai_ok") + (d.provider_label || "");
+      document.getElementById("btnAiToggle").classList.toggle("hidden", !aiState.origImg);
+      document.getElementById("btnAiToggle").textContent = t("btn_ai_orig");
+      document.getElementById("btnAiDl").classList.remove("hidden");
+      document.getElementById("btnLibSave").classList.remove("hidden");
+      syncUI();
+      scheduleGenerate();
+    } else {
+      document.getElementById("aiStatus").textContent = t("toast_ai_err") + (d.error || "failed");
+      showToast(t("toast_ai_err") + (d.error || "failed"));
+    }
+  } else if (d.action === "lib_updated") {
+    if (d.ok) {
+      aiState.library = d.library || [];
+      renderLibrary();
+      if (d.saved) showToast(t("toast_lib_saved"));
+    } else {
+      showToast(t("toast_err") + (d.error || "failed"));
+    }
+  } else if (d.action === "lib_loaded") {
+    if (d.ok) {
+      state.img_b64 = d.img_b64; state.img_w = d.img_w; state.img_h = d.img_h;
+      aiState.origImg = { b64: d.img_b64, w: d.img_w, h: d.img_h, dataUrl: d.preview_url || "" };
+      aiState.lastPngUrl = d.preview_url || "";
+      aiState.lastPrompt = (d.item && d.item.name) || "Art";
+      if (state.mode !== "logo" && state.mode !== "photo") state.mode = "photo";
+      document.getElementById("btnAiDl").classList.remove("hidden");
+      syncUI();
+      scheduleGenerate();
+      showToast(t("toast_lib_loaded") + aiState.lastPrompt);
+    }
   } else if (d.action === "exported") {
     if (d.ok) showToast(t("toast_saved") + d.path);
     else showToast(t("toast_err") + (d.error || "failed"));
@@ -3755,7 +5282,7 @@ if (window.chrome && window.chrome.webview && typeof window.chrome.webview.addEv
 }
 
 document.getElementById("selLang").value = state.lang;
-applyTheme(state.theme, false);
+_setTheme(state.theme, false);
 applyI18n();
 renderPlanners();
 syncUI();
@@ -3876,6 +5403,70 @@ def _dispatch_message(raw: Any, post_fn: Any) -> Dict[str, Any]:
             post_fn(json.dumps({"action": "printer_info", **pinfo}))
         fonts = _list_system_fonts()
         post_fn(json.dumps({"action": "system_fonts", "fonts": fonts}))
+        cfg = _CONFIG_STORE.load()
+        post_fn(json.dumps({
+            "action": "cfg_info",
+            "ai_provider": cfg.get("ai_provider", "cloudflare"),
+            "export_folder": cfg.get("export_folder", ""),
+            "theme": cfg.get("theme", "auto"),
+            "lang": cfg.get("lang", "auto"),
+            "library": _ART_LIB.list_items(),
+        }))
+        return {"ok": True}
+    if act == "ai_generate":
+        prompt = str(req.get("prompt") or "").strip()
+        ai_style = str(req.get("ai_style") or "stencil").strip()
+        src_b64 = str(req.get("source_png_b64") or "").strip()
+        def _worker() -> None:
+            try:
+                raw_bytes, prov_lbl = _generate_ai_stencil_image(prompt, ai_style=ai_style, source_png_b64=src_b64)
+                gb64, gw, gh, data_url = _png_bytes_to_gray_payload(raw_bytes)
+                post_fn(json.dumps({
+                    "action": "ai_generated",
+                    "ok": True,
+                    "img_b64": gb64,
+                    "img_w": gw,
+                    "img_h": gh,
+                    "preview_url": data_url,
+                    "provider_label": prov_lbl,
+                    "ai_style": ai_style,
+                    "prompt": prompt,
+                }))
+            except Exception as ex:
+                post_fn(json.dumps({"action": "ai_generated", "ok": False, "error": str(ex)}))
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True}
+    if act == "lib_save":
+        try:
+            entry, items = _ART_LIB.save_item(
+                str(req.get("name") or "Saved Art"),
+                str(req.get("png_b64") or ""),
+                style=str(req.get("style") or "stencil"),
+            )
+            post_fn(json.dumps({"action": "lib_updated", "ok": True, "saved": entry, "library": items}))
+        except Exception as ex:
+            post_fn(json.dumps({"action": "lib_updated", "ok": False, "error": str(ex)}))
+        return {"ok": True}
+    if act == "lib_load":
+        loaded = _ART_LIB.load_item(str(req.get("id") or ""))
+        if loaded:
+            it, raw_bytes = loaded
+            gb64, gw, gh, data_url = _png_bytes_to_gray_payload(raw_bytes)
+            post_fn(json.dumps({
+                "action": "lib_loaded",
+                "ok": True,
+                "item": it,
+                "img_b64": gb64,
+                "img_w": gw,
+                "img_h": gh,
+                "preview_url": data_url,
+            }))
+        else:
+            post_fn(json.dumps({"action": "lib_loaded", "ok": False, "error": "Not found"}))
+        return {"ok": True}
+    if act == "lib_delete":
+        items = _ART_LIB.delete_item(str(req.get("id") or ""))
+        post_fn(json.dumps({"action": "lib_updated", "ok": True, "library": items}))
         return {"ok": True}
     if act == "generate":
         res = _ENGINE.generate(req.get("params") or {}, for_export=False)
@@ -3934,7 +5525,7 @@ def _open_or_show_dock() -> Any:
     if ui is not None and hasattr(ui, "create_dock_panel"):
         _DOCK_REF = ui.create_dock_panel(
             html=build_ui_html(),
-            title=f"🎨 {PLUGIN_NAME} v{PLUGIN_VERSION}",
+            title=f"{PLUGIN_NAME} v{PLUGIN_VERSION}",
             width=1060,
             height=720,
             on_message=_on_msg,
@@ -3943,7 +5534,7 @@ def _open_or_show_dock() -> Any:
         )
     elif hasattr(orca, "create_webview_dock"):
         _DOCK_REF = orca.create_webview_dock(
-            title=f"🎨 {PLUGIN_NAME} v{PLUGIN_VERSION}",
+            title=f"{PLUGIN_NAME} v{PLUGIN_VERSION}",
             html=build_ui_html(),
             on_message=_on_msg,
             on_close=_on_close,
@@ -3967,19 +5558,31 @@ _PluginBase = getattr(orca, "base", object) if orca is not None else object
 
 
 class StencilPageCapability(_PagesBase):
+    def on_load(self) -> None:
+        _CONFIG_STORE.bind_cap(self)
+
     def get_name(self) -> str:
         return PLUGIN_NAME
 
     def has_config_ui(self) -> bool:
-        return False
+        return True
+
+    def get_default_config(self) -> Dict[str, Any]:
+        return dict(_DEFAULT_CFG)
+
+    def get_config_ui(self) -> str:
+        _CONFIG_STORE.bind_cap(self)
+        return _render_config_html(self)
 
     def get_ui(self) -> str:
+        _CONFIG_STORE.bind_cap(self)
         return build_ui_html()
 
     def get_html(self) -> str:
-        return build_ui_html()
+        return self.get_ui()
 
     def on_message(self, raw: Any) -> None:
+        _CONFIG_STORE.bind_cap(self)
         def _post(msg: str) -> None:
             try:
                 if hasattr(self, "post_message"):
@@ -3992,13 +5595,27 @@ class StencilPageCapability(_PagesBase):
 
 
 class StencilScriptCapability(_ScriptBase):
+    def on_load(self) -> None:
+        _CONFIG_STORE.bind_cap(self)
+
     def get_name(self) -> str:
         return PLUGIN_NAME
+
+    def has_config_ui(self) -> bool:
+        return True
+
+    def get_default_config(self) -> Dict[str, Any]:
+        return dict(_DEFAULT_CFG)
+
+    def get_config_ui(self) -> str:
+        _CONFIG_STORE.bind_cap(self)
+        return _render_config_html(self)
 
     def on_unload(self) -> None:
         _close_dock()
 
     def execute(self) -> Any:
+        _CONFIG_STORE.bind_cap(self)
         _open_or_show_dock()
         if orca is not None and hasattr(orca, "ExecutionResult"):
             return orca.ExecutionResult.success(f"{PLUGIN_NAME} v{PLUGIN_VERSION} ready.")
@@ -4009,6 +5626,7 @@ if orca is not None and hasattr(orca, "plugin"):
     @orca.plugin
     class OrcaStencilStudioPlugin(_PluginBase):
         def register_capabilities(self) -> None:
+            _declare_plugin_permissions()
             orca.register_capability(StencilScriptCapability)
             orca.register_capability(StencilPageCapability)
 
