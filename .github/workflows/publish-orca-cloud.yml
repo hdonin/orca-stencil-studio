@@ -26,7 +26,7 @@ jobs:
           node-version: "20"
       - name: Run plugin self-test & CI Guards
         run: |
-          python -m pip install --upgrade pip "numpy>=1.26.0" "shapely>=2.0.0" "contourpy>=1.2.0" "fonttools>=4.69.1"
+          python -m pip install --upgrade pip "numpy>=1.26.0" "pillow>=11.0.0" "shapely>=2.0.0" "contourpy>=1.2.0" "fonttools>=4.69.1"
           python -m py_compile "$PLUGIN_FILE"
           python "$PLUGIN_FILE"
           python - << 'PY'
@@ -48,6 +48,7 @@ jobs:
           mock_orca.pages = types.SimpleNamespace(PagesPluginCapabilityBase=_G)
           mock_orca.plugin = lambda cls: (plugins.append(cls) or cls)
           mock_orca.register_capability = lambda c: caps.append(c)
+          mock_orca.request_permissions = lambda **kw: None
           sys.modules["orca"] = mock_orca
 
           spec = importlib.util.spec_from_file_location("ci_plugin_mod", pf)
